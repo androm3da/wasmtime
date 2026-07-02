@@ -43,6 +43,20 @@ pub enum LibCall {
     FmaF32,
     /// fma.f64
     FmaF64,
+    /// fdiv.f32 (for targets without a hardware single-precision divide)
+    DivF32,
+    /// sqrt.f32 (for targets without a hardware single-precision sqrt)
+    SqrtF32,
+    /// fadd.f64 (for targets without hardware double-precision arithmetic)
+    AddF64,
+    /// fsub.f64
+    SubF64,
+    /// fmul.f64
+    MulF64,
+    /// fdiv.f64
+    DivF64,
+    /// sqrt.f64 (for targets without a hardware double-precision sqrt)
+    SqrtF64,
     /// libc.memcpy
     Memcpy,
     /// libc.memset
@@ -84,6 +98,13 @@ impl FromStr for LibCall {
             "NearestF64" => Ok(Self::NearestF64),
             "FmaF32" => Ok(Self::FmaF32),
             "FmaF64" => Ok(Self::FmaF64),
+            "DivF32" => Ok(Self::DivF32),
+            "SqrtF32" => Ok(Self::SqrtF32),
+            "AddF64" => Ok(Self::AddF64),
+            "SubF64" => Ok(Self::SubF64),
+            "MulF64" => Ok(Self::MulF64),
+            "DivF64" => Ok(Self::DivF64),
+            "SqrtF64" => Ok(Self::SqrtF64),
             "Memcpy" => Ok(Self::Memcpy),
             "Memset" => Ok(Self::Memset),
             "Memmove" => Ok(Self::Memmove),
@@ -114,6 +135,13 @@ impl LibCall {
             NearestF64,
             FmaF32,
             FmaF64,
+            DivF32,
+            SqrtF32,
+            AddF64,
+            SubF64,
+            MulF64,
+            DivF64,
+            SqrtF64,
             Memcpy,
             Memset,
             Memmove,
@@ -145,6 +173,24 @@ impl LibCall {
                 sig.params.push(AbiParam::new(ty));
                 sig.params.push(AbiParam::new(ty));
                 sig.returns.push(AbiParam::new(ty));
+            }
+            LibCall::DivF32 => {
+                sig.params.push(AbiParam::new(F32));
+                sig.params.push(AbiParam::new(F32));
+                sig.returns.push(AbiParam::new(F32));
+            }
+            LibCall::SqrtF32 => {
+                sig.params.push(AbiParam::new(F32));
+                sig.returns.push(AbiParam::new(F32));
+            }
+            LibCall::SqrtF64 => {
+                sig.params.push(AbiParam::new(F64));
+                sig.returns.push(AbiParam::new(F64));
+            }
+            LibCall::AddF64 | LibCall::SubF64 | LibCall::MulF64 | LibCall::DivF64 => {
+                sig.params.push(AbiParam::new(F64));
+                sig.params.push(AbiParam::new(F64));
+                sig.returns.push(AbiParam::new(F64));
             }
             LibCall::Memcpy | LibCall::Memmove => {
                 // void* memcpy(void *dest, const void *src, size_t count);

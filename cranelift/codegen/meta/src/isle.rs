@@ -139,6 +139,7 @@ pub fn get_isle_compilations(
     let src_isa_aarch64 = codegen_crate_dir.join("src").join("isa").join("aarch64");
     let src_isa_s390x = codegen_crate_dir.join("src").join("isa").join("s390x");
     let src_isa_risc_v = codegen_crate_dir.join("src").join("isa").join("riscv64");
+    let src_isa_hexagon = codegen_crate_dir.join("src").join("isa").join("hexagon");
     #[cfg(feature = "pulley")]
     let src_isa_pulley_shared = codegen_crate_dir
         .join("src")
@@ -255,6 +256,21 @@ pub fn get_isle_compilations(
                         src_isa_risc_v.join("inst.isle"),
                         src_isa_risc_v.join("inst_vector.isle"),
                         src_isa_risc_v.join("lower.isle"),
+                    ],
+                ]
+                .concat(),
+                untracked_inputs: vec![numerics_isle.clone(), clif_lower_isle.clone()],
+            },
+            // The hexagon instruction selector.
+            IsleCompilation {
+                name: "hexagon".to_string(),
+                output: gen_dir.join("isle_hexagon.rs"),
+                tracked_inputs: [
+                    vec![prelude_isle.clone(), prelude_lower_isle.clone()],
+                    spec_inputs(&[]),
+                    vec![
+                        src_isa_hexagon.join("inst.isle"),
+                        src_isa_hexagon.join("lower.isle"),
                     ],
                 ]
                 .concat(),

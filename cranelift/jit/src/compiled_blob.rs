@@ -41,7 +41,7 @@ impl CompiledBlob {
         let mut veneer_count = 0;
         for reloc in &relocs {
             match reloc.kind {
-                Reloc::Arm64Call => veneer_count += 1,
+                Reloc::Arm64Call | Reloc::HexagonB22PCRel => veneer_count += 1,
                 _ => {}
             }
         }
@@ -305,6 +305,77 @@ impl CompiledBlob {
                     let at = at as *mut u32;
                     unsafe {
                         modify_inst32(at, |i| i | ((pcrel & 0xfff) << 20));
+                    }
+                }
+
+                Reloc::HexagonB22PCRel => {
+                    let base = get_address(name);
+                    let what = unsafe { base.offset(isize::try_from(addend).unwrap()) };
+                    let pcrel = (what as isize) - (at as isize);
+                    let word_off = pcrel >> 2;
+                    let iptr = at as *mut u32;
+
+                    // J2_call encodes a signed 22-bit word-aligned PC-relative
+                    // offset (range ±8 MB). Split-field layout:
+                    //   word offset bits [12:0]  → instruction bits [13:1]
+                    //   word offset bits [21:13] → instruction bits [24:16]
+                    let encode_b22 = |w: isize| -> u32 {
+                        let w = (w as u32) & 0x003F_FFFF;
+                        ((w & 0x1FFF) << 1) | (((w >> 13) & 0x1FF) << 16)
+                    };
+
+                    if word_off >= -(1_isize << 21) && word_off < (1_isize << 21) {
+                        unsafe {
+                            modify_inst32(iptr, |inst| (inst & !0x01FF_3FFE) | encode_b22(word_off))
+                        };
+                    } else {
+                        // Target is out of the ±8 MB B22 range — emit a veneer
+                        // that loads the absolute address into R28 and jumps.
+                        let veneer_idx = next_veneer_idx;
+                        next_veneer_idx += 1;
+                        assert!(
+                            veneer_idx < self.veneer_count,
+                            "HexagonB22PCRel veneer overflow"
+                        );
+                        let veneer =
+                            unsafe { self.ptr.byte_add(self.size + veneer_idx * VENEER_SIZE) };
+
+                        // Encode: immext(#abs>>6) ; r28 = ##abs ; jumpr r28
+                        // (3 × 4-byte instructions = 12 bytes, fits in VENEER_SIZE=24)
+                        let target_addr_64 = what.addr() as u64;
+                        // On 64-bit systems, verify address fits in 32-bit range for Hexagon PC-relative encoding
+                        assert!(
+                            target_addr_64 <= u32::MAX as u64,
+                            "JIT veneer target address {} exceeds 32-bit range; cannot encode for Hexagon",
+                            target_addr_64
+                        );
+                        let target_addr = target_addr_64 as u32;
+                        let ext = 0x0000_4000u32
+                            | ((target_addr >> 6) & 0x3FFF)
+                            | (((target_addr >> 20) & 0xFFF) << 16);
+                        let low6 = target_addr & 0x3F;
+                        // A2_tfrsi R28 (hw_enc=28 = 0x1C): 0x7800C000 | low6<<5 | 28
+                        let tfrsi = 0x7800_C000u32 | ((low6 & 0x1FF) << 5) | 28;
+                        // J2_jumpr R28: 0x5280C000 | R28<<16
+                        let jumpr = 0x5280_C000u32 | (28u32 << 16);
+                        unsafe {
+                            write_unaligned(veneer.cast::<u32>(), ext);
+                            write_unaligned(veneer.byte_add(4).cast::<u32>(), tfrsi);
+                            write_unaligned(veneer.byte_add(8).cast::<u32>(), jumpr);
+                        }
+
+                        // Redirect the call to the veneer.
+                        let vpoff = (veneer as isize) - (at as isize);
+                        let vword_off = vpoff >> 2;
+                        assert!(
+                            vword_off >= -(1_isize << 21) && vword_off < (1_isize << 21),
+                            "HexagonB22PCRel veneer itself out of range"
+                        );
+                        unsafe {
+                            modify_inst32(iptr, |inst| {
+                                (inst & !0x01FF_3FFE) | encode_b22(vword_off)
+                            })
+                        };
                     }
                 }
 

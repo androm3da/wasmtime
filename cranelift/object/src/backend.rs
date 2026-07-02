@@ -103,6 +103,7 @@ impl ObjectBuilder {
                 object::Architecture::Riscv64
             }
             target_lexicon::Architecture::S390x => object::Architecture::S390x,
+            target_lexicon::Architecture::Hexagon => object::Architecture::Hexagon,
             architecture => {
                 return Err(ModuleError::Backend(anyhow!(
                     "target architecture {architecture:?} is unsupported",
@@ -1103,6 +1104,18 @@ impl ObjectModule {
                 RelocationFlags::Elf {
                     r_type: object::elf::R_RISCV_PCREL_HI20,
                 }
+            }
+            Reloc::HexagonB22PCRel => {
+                assert_eq!(
+                    self.object.format(),
+                    object::BinaryFormat::Elf,
+                    "HexagonB22PCRel is not supported for this file format"
+                );
+                // R_HEX_B22_PCREL = 1 per the Hexagon ELF psABI (verified
+                // against `llvm-mc -filetype=obj` output via `readelf -r`).
+                // The `object` crate does not expose a named constant for
+                // this relocation, so the literal is used here.
+                RelocationFlags::Elf { r_type: 1 }
             }
             // FIXME
             reloc => unimplemented!("{:?}", reloc),

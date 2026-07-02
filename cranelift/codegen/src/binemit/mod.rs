@@ -138,6 +138,11 @@ pub enum Reloc {
     /// this relocation needs to fill the 8-bit immediate that's part of the
     /// `call_indirect_host` opcode (an opaque identifier used by the host).
     PulleyCallIndirectHost,
+
+    /// Hexagon `call #r22:2` (R_HEX_B22_PCREL) — a 22-bit PC-relative word
+    /// offset packed into the J2_call instruction word, used for direct calls
+    /// to an `ExternalName`.
+    HexagonB22PCRel,
 }
 
 impl fmt::Display for Reloc {
@@ -174,6 +179,7 @@ impl fmt::Display for Reloc {
             Self::Aarch64AddAbsLo12Nc => write!(f, "Aarch64AddAbsLo12Nc"),
             Self::S390xTlsGd64 => write!(f, "TlsGd64"),
             Self::S390xTlsGdCall => write!(f, "TlsGdCall"),
+            Self::HexagonB22PCRel => write!(f, "HexagonB22PCRel"),
             Self::PulleyPcRel => write!(f, "PulleyPcRel"),
             Self::PulleyCallIndirectHost => write!(f, "PulleyCallIndirectHost"),
         }

@@ -1,0 +1,1285 @@
+;;;; Hexagon instruction definitions.
+;;;; This file defines the machine instructions for the Hexagon backend.
+
+;;;; External primitive types used by this backend.
+(type AMode (primitive AMode))
+(type BoxCallInfo (primitive BoxCallInfo))
+(type BoxCallIndInfo (primitive BoxCallIndInfo))
+(type BoxReturnCallInfo (primitive BoxReturnCallInfo))
+(type BoxReturnCallIndInfo (primitive BoxReturnCallIndInfo))
+(type VecMachLabel extern (enum))
+
+;; The main MInst instruction type.
+(type MInst
+  (enum
+    ;; No-op of zero size.
+    (Nop0)
+    ;; No-op of 4 bytes (one instruction slot).
+    (Nop4)
+
+    ;; ALU register-register operations (Rd = Rs OP Rt).
+    (AluRRR
+      (alu_op AluOp)
+      (rd WritableReg)
+      (rs Reg)
+      (rt Reg))
+
+    ;; ALU register-immediate operations (Rd = Rs OP #imm).
+    (AluRRI
+      (alu_op AluOpImm)
+      (rd WritableReg)
+      (rs Reg)
+      (imm i32))
+
+    ;; Load immediate into register (Rd = #imm).
+    (LoadImm
+      (rd WritableReg)
+      (imm i32))
+
+    ;; Load from memory: Rd = mem[Rs + #offset].
+    (Load
+      (op LoadOp)
+      (rd WritableReg)
+      (mem AMode))
+
+    ;; Store to memory: mem[Rs + #offset] = Rt.
+    (Store
+      (op StoreOp)
+      (mem AMode)
+      (src Reg))
+
+    ;; Compare-and-branch style: compare writes a predicate register.
+    (CmpRR
+      (op CmpOp)
+      (rd WritableReg)
+      (rs Reg)
+      (rt Reg))
+
+    ;; Compare register against immediate.
+    (CmpRI
+      (op CmpOp)
+      (rd WritableReg)
+      (rs Reg)
+      (imm i32))
+
+    ;; Conditional branch on a predicate register.
+    ;; Both taken and not_taken targets are encoded; during emission,
+    ;; the conditional branch to `taken` is emitted, followed by an
+    ;; unconditional jump to `not_taken`.
+    (CondBr
+      (pred Reg)
+      (negated bool)
+      (taken MachLabel)
+      (not_taken MachLabel))
+
+    ;; Unconditional jump to label.
+    (Jump
+      (target MachLabel))
+
+    ;; Call a function by name.
+    (Call
+      (info BoxCallInfo))
+
+    ;; Call a function indirectly through a register.
+    (CallInd
+      (info BoxCallIndInfo))
+
+    ;; Return from function (jumpr R31).
+    (Ret)
+
+    ;; Register move (Rd = Rs).
+    (Mov
+      (rd WritableReg)
+      (rm Reg)
+      (ty Type))
+
+    ;; Sign/zero extend.
+    (Extend
+      (rd WritableReg)
+      (rn Reg)
+      (signed bool)
+      (from_bits u8)
+      (to_bits u8))
+
+    ;; Load address (lea-style).
+    (LoadAddr
+      (rd WritableReg)
+      (mem AMode))
+
+    ;; Arguments pseudo-instruction.
+    (Args
+      (args VecArgPair))
+
+    ;; Return values pseudo-instruction.
+    (Rets
+      (rets VecRetPair))
+
+    ;; Dummy use to keep a value alive.
+    (DummyUse
+      (reg Reg))
+
+    ;; Trap / undefined instruction.
+    (Udf
+      (trap_code TrapCode))
+
+    ;; Unwind pseudo-instruction.
+    (Unwind
+      (inst UnwindInst))
+
+    ;; Virtual SP offset adjustment pseudo-instruction.
+    (VirtualSPOffsetAdj
+      (offset i64))
+
+    ;; Return call (tail call) to a named function.
+    (ReturnCall
+      (info BoxReturnCallInfo))
+
+    ;; Return call (tail call) through a register.
+    (ReturnCallInd
+      (info BoxReturnCallIndInfo))
+
+    ;; Branch table.
+    (BrTable
+      (ridx Reg)
+      (targets BoxVecMachLabel))
+
+    ;; Transfer from predicate to GPR.
+    (PredToGpr
+      (rd WritableReg)
+      (ps Reg))
+
+    ;; Transfer from GPR to predicate.
+    (GprToPred
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Trap-if: trap on a condition.
+    (TrapIf
+      (rs Reg)
+      (rt Reg)
+      (cc IntCC)
+      (trap_code TrapCode))
+
+    ;; An inline constant load (for large immediates).
+    (LoadInlineConst
+      (rd WritableReg)
+      (ty Type)
+      (imm u64))
+
+    ;; Bitwise NOT (Rd = ~Rs).
+    (BitNot
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Negate (Rd = -Rs, i.e., Rd = sub(R0, Rs) where R0 is used as zero src).
+    (Neg
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Move from a physical register (not detected as a generic "move").
+    (MovFromPReg
+      (rd WritableReg)
+      (src PReg))
+
+    ;; Count leading zeros (Rd = cl0(Rs)).
+    (Clz
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Count trailing zeros (Rd = ct0(Rs)).
+    (Ctz
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Population count (Rd = popcount(Rs)).
+    ;; Note: Hexagon popcount works on 64-bit pairs, so the 32-bit version
+    ;; needs the source zero-extended to a 64-bit register pair.
+    (Popcnt
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Bit reverse (Rd = brev(Rs)).
+    (Brev
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Byte swap (Rd = swiz(Rs)).
+    (Bswap
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Unsigned 32-bit division pseudo-instruction.
+    ;; Computes both quotient and remainder using unrolled shift-and-subtract.
+    ;; rd_quot = rs_num / rt_denom, rd_rem = rs_num % rt_denom.
+    (Udiv32
+      (rd_quot WritableReg)
+      (rd_rem WritableReg)
+      (rs_num Reg)
+      (rt_denom Reg)
+      (tmp1 WritableReg)
+      (tmp2 WritableReg)
+      (tmp3 WritableReg)
+      (tmp4 WritableReg))
+
+    ;; 32×32 → 64-bit multiply: Rdd = mpy(Rs, Rt) (signed) or mpyu(Rs, Rt) (unsigned).
+    ;; Returns result in two 32-bit registers (lo, hi).
+    (Mpy64
+      (is_signed bool)
+      (rd_lo WritableReg)
+      (rd_hi WritableReg)
+      (rs Reg)
+      (rt Reg))
+
+    ;; Single-precision float ALU: Rd = sfop(Rs, Rt).
+    (SfAlu
+      (op SfAluOp)
+      (rd WritableReg)
+      (rs Reg)
+      (rt Reg))
+
+    ;; Single-precision float compare: writes result as 0/1 to GPR.
+    ;; Internally uses predicate register then converts via mux.
+    (SfCmp
+      (op SfCmpOp)
+      (rd WritableReg)
+      (rs Reg)
+      (rt Reg))
+
+    ;; Single-precision float conversion.
+    (SfConvert
+      (op SfConvertOp)
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Double-precision float ALU: Rdd = dfop(Rss, Rtt).
+    ;; Uses fixed register pairs R7:R6 and R9:R8 via regalloc constraints.
+    (DfAlu
+      (op DfAluOp)
+      (rd_lo WritableReg)
+      (rd_hi WritableReg)
+      (rs_lo Reg)
+      (rs_hi Reg)
+      (rt_lo Reg)
+      (rt_hi Reg))
+
+    ;; Double-precision float multiply (multi-instruction sequence).
+    ;; Uses fixed register pairs R7:R6, R9:R8, and R11:R10 as temp.
+    (DfMul
+      (rd_lo WritableReg)
+      (rd_hi WritableReg)
+      (rs_lo Reg)
+      (rs_hi Reg)
+      (rt_lo Reg)
+      (rt_hi Reg))
+
+    ;; Double-precision float compare: result is 0 or 1 in GPR.
+    ;; Uses fixed register pairs R7:R6 and R9:R8.
+    (DfCmp
+      (op DfCmpOp)
+      (rd WritableReg)
+      (rs_lo Reg)
+      (rs_hi Reg)
+      (rt_lo Reg)
+      (rt_hi Reg))
+
+    ;; Convert GPR to register pair (sf2df, w2df, etc.).
+    ;; Destination uses fixed pair R7:R6.
+    (ConvertGprToPair
+      (op GprToPairConvertOp)
+      (rd_lo WritableReg)
+      (rd_hi WritableReg)
+      (rs Reg))
+
+    ;; Convert register pair to GPR (df2sf, df2w_chop, etc.).
+    ;; Source uses fixed pair R7:R6.
+    (ConvertPairToGpr
+      (op PairToGprConvertOp)
+      (rd WritableReg)
+      (rs_lo Reg)
+      (rs_hi Reg))
+
+    ;; Convert register pair to register pair (df2d_chop, d2df, etc.).
+    ;; Uses fixed pair R7:R6 for both input and output.
+    (ConvertPairToPair
+      (op PairToPairConvertOp)
+      (rd_lo WritableReg)
+      (rd_hi WritableReg)
+      (rs_lo Reg)
+      (rs_hi Reg))
+
+    ;; Single-precision float division: Rd = Rs / Rt.
+    ;; Uses sfrecipa + Newton-Raphson iteration (full precision).
+    ;; Needs 5 temp registers for the NR sequence.
+    (SfDiv
+      (rd WritableReg)
+      (rs Reg)
+      (rt Reg)
+      (tmp1 WritableReg)
+      (tmp2 WritableReg)
+      (tmp3 WritableReg)
+      (tmp4 WritableReg)
+      (tmp5 WritableReg))
+
+    ;; Single-precision float square root: Rd = sqrt(Rs).
+    ;; Uses sfinvsqrta + Newton-Raphson iteration (3 iterations).
+    ;; Needs 5 temp registers for the NR sequence.
+    (SfSqrt
+      (rd WritableReg)
+      (rs Reg)
+      (tmp1 WritableReg)
+      (tmp2 WritableReg)
+      (tmp3 WritableReg)
+      (tmp4 WritableReg)
+      (tmp5 WritableReg))
+
+    ;; ---- HVX vector instructions ----
+
+    ;; Vector load: load 16 bytes (v128) from memory into an HVX register.
+    ;; Implemented as a pseudo-instruction that emits 4 scalar word loads
+    ;; + vector construction via vsplat + vinsertwr.
+    (VecLoad
+      (dst WritableReg)
+      (mem AMode))
+
+    ;; Vector store: store 16 bytes (v128) from an HVX register to memory.
+    ;; Implemented as a pseudo-instruction that emits vector extraction
+    ;; via vextractw + 4 scalar word stores.
+    (VecStore
+      (src Reg)
+      (mem AMode))
+
+    ;; Vector register move (Vd = Vu).
+    (VecMov
+      (dst WritableReg)
+      (src Reg))
+
+    ;; Vector ALU: Vd = Vu OP Vv (element-wise operations).
+    (VecAluRR
+      (op VecAluOp)
+      (dst WritableReg)
+      (src1 Reg)
+      (src2 Reg))
+
+    ;; Vector bitwise NOT: Vd = vnot(Vu).
+    (VecBitNot
+      (dst WritableReg)
+      (src Reg))
+
+    ;; Vector splat: broadcast a scalar to all lanes.
+    (VecSplat
+      (lane_ty VecLaneType)
+      (dst WritableReg)
+      (src Reg))
+
+    ;; Vector extract lane: extract a scalar lane from a vector.
+    (VecExtractLane
+      (lane_ty VecLaneType)
+      (dst WritableReg)
+      (src Reg)
+      (lane u8))
+
+    ;; Vector extract word at dynamic byte offset: Rd = vextract(Vu, Rs).
+    (VecExtractLaneDyn
+      (dst WritableReg)
+      (src Reg)
+      (byte_off Reg))
+
+    ;; Vector insert lane: insert a scalar into a vector lane.
+    (VecInsertLane
+      (lane_ty VecLaneType)
+      (dst WritableReg)
+      (src_vec Reg)
+      (src_scalar Reg)
+      (lane u8))
+
+    ;; Vector unary: Vd = op(Vu) (single-source).
+    (VecUnary
+      (op VecUnaryOp)
+      (dst WritableReg)
+      (src Reg))
+
+    ;; Vector shift: Vd = op(Vu, Rt) (vector shifted by scalar).
+    (VecShift
+      (op VecShiftOp)
+      (dst WritableReg)
+      (src Reg)
+      (amt Reg))
+
+    ;; Vector constant: load a 128-bit constant into a vector register.
+    (VecConst
+      (dst WritableReg)
+      (const_data u128))
+
+    ;; Vector build from 4 scalar words: Vd = [w0, w1, w2, w3].
+    (VecBuild4W
+      (dst WritableReg)
+      (w0 Reg)
+      (w1 Reg)
+      (w2 Reg)
+      (w3 Reg))
+
+    ;; Vector shuffle: Vd = shuffle(Vu, Vv, mask).
+    ;; mask is a 128-bit constant where each byte is an index 0-31
+    ;; (0-15 from src1, 16-31 from src2). Out-of-range indices produce 0.
+    (VecShuffle
+      (dst WritableReg)
+      (src1 Reg)
+      (src2 Reg)
+      (mask u128))
+  )
+)
+
+;; HVX vector ALU operations.
+(type VecAluOp
+  (enum
+    AddB    ;; Vd.b = vadd(Vu.b, Vv.b)
+    AddH    ;; Vd.h = vadd(Vu.h, Vv.h)
+    AddW    ;; Vd.w = vadd(Vu.w, Vv.w)
+    SubB    ;; Vd.b = vsub(Vu.b, Vv.b)
+    SubH    ;; Vd.h = vsub(Vu.h, Vv.h)
+    SubW    ;; Vd.w = vsub(Vu.w, Vv.w)
+    And     ;; Vd = vand(Vu, Vv)
+    Or      ;; Vd = vor(Vu, Vv)
+    Xor     ;; Vd = vxor(Vu, Vv)
+    MinB    ;; Vd.b = vmin(Vu.b, Vv.b)
+    MinH    ;; Vd.h = vmin(Vu.h, Vv.h)
+    MinW    ;; Vd.w = vmin(Vu.w, Vv.w)
+    MaxB    ;; Vd.b = vmax(Vu.b, Vv.b)
+    MaxH    ;; Vd.h = vmax(Vu.h, Vv.h)
+    MaxW    ;; Vd.w = vmax(Vu.w, Vv.w)
+    MinUB   ;; Vd.ub = vminu(Vu.ub, Vv.ub)
+    MinUH   ;; Vd.uh = vminu(Vu.uh, Vv.uh)
+    MaxUB   ;; Vd.ub = vmaxu(Vu.ub, Vv.ub)
+    MaxUH   ;; Vd.uh = vmaxu(Vu.uh, Vv.uh)
+    SatAddB ;; Vd.b = vadds(Vu.b, Vv.b)
+    SatAddUB ;; Vd.ub = vadds(Vu.ub, Vv.ub)
+    SatAddH ;; Vd.h = vadds(Vu.h, Vv.h)
+    SatAddUH ;; Vd.uh = vadds(Vu.uh, Vv.uh)
+    SatSubB ;; Vd.b = vsubs(Vu.b, Vv.b)
+    SatSubUB ;; Vd.ub = vsubs(Vu.ub, Vv.ub)
+    SatSubH ;; Vd.h = vsubs(Vu.h, Vv.h)
+    SatSubUH ;; Vd.uh = vsubs(Vu.uh, Vv.uh)
+    MpyiHH  ;; Vd.h = vmpyi(Vu.h, Vv.h)
+    AvgRndB ;; Vd.b = vavg(Vu.b, Vv.b):rnd
+    AvgRndUB ;; Vd.ub = vavg(Vu.ub, Vv.ub):rnd
+    AvgRndH ;; Vd.h = vavg(Vu.h, Vv.h):rnd
+    AvgRndUH ;; Vd.uh = vavg(Vu.uh, Vv.uh):rnd
+  )
+)
+
+;; Vector unary operations (single source).
+(type VecUnaryOp
+  (enum
+    AbsB    ;; Vd.b = vabs(Vu.b)
+    AbsH    ;; Vd.h = vabs(Vu.h)
+    AbsW    ;; Vd.w = vabs(Vu.w)
+    NegB    ;; Vd.b = vsub(V0.b, Vu.b) (negate via sub from zero)
+    NegH    ;; Vd.h = vsub(V0.h, Vu.h)
+    NegW    ;; Vd.w = vsub(V0.w, Vu.w)
+  )
+)
+
+;; Vector shift operations (Vu shifted by scalar Rt).
+(type VecShiftOp
+  (enum
+    AslH    ;; Vd.h = vasl(Vu.h, Rt)
+    AslW    ;; Vd.w = vasl(Vu.w, Rt)
+    AsrH    ;; Vd.h = vasr(Vu.h, Rt)
+    AsrW    ;; Vd.w = vasr(Vu.w, Rt)
+    LsrH    ;; Vd.h = vlsr(Vu.h, Rt)
+    LsrW    ;; Vd.w = vlsr(Vu.w, Rt)
+  )
+)
+
+;; Vector lane types for splat/extract/insert operations.
+(type VecLaneType
+  (enum
+    B   ;; 8-bit byte
+    H   ;; 16-bit halfword
+    W   ;; 32-bit word
+  )
+)
+
+;; Double-precision float ALU operations.
+(type DfAluOp
+  (enum
+    Add    ;; Rdd = dfadd(Rss, Rtt)
+    Sub    ;; Rdd = dfsub(Rss, Rtt)
+    Min    ;; Rdd = dfmin(Rss, Rtt) (V67+)
+    Max    ;; Rdd = dfmax(Rss, Rtt) (V67+)
+  )
+)
+
+;; Double-precision float compare operations.
+(type DfCmpOp
+  (enum
+    Eq     ;; Pd = dfcmp.eq(Rss, Rtt)
+    Gt     ;; Pd = dfcmp.gt(Rss, Rtt)
+    Ge     ;; Pd = dfcmp.ge(Rss, Rtt)
+    Uo     ;; Pd = dfcmp.uo(Rss, Rtt) (unordered)
+  )
+)
+
+;; Conversions from GPR to register pair.
+(type GprToPairConvertOp
+  (enum
+    Sf2Df    ;; f32 -> f64 (fpromote)
+    W2Df     ;; signed i32 -> f64
+    Uw2Df    ;; unsigned i32 -> f64
+    Sf2d     ;; f32 -> signed i64 (truncate)
+    Sf2ud    ;; f32 -> unsigned i64 (truncate)
+  )
+)
+
+;; Conversions from register pair to GPR.
+(type PairToGprConvertOp
+  (enum
+    Df2Sf      ;; f64 -> f32 (fdemote)
+    Df2wChop   ;; f64 -> signed i32 (truncate)
+    Df2uwChop  ;; f64 -> unsigned i32 (truncate)
+    D2sf       ;; signed i64 -> f32
+    Ud2sf      ;; unsigned i64 -> f32
+  )
+)
+
+;; Conversions from register pair to register pair.
+(type PairToPairConvertOp
+  (enum
+    Df2dChop   ;; f64 -> signed i64 (truncate)
+    Df2udChop  ;; f64 -> unsigned i64 (truncate)
+    D2df       ;; signed i64 -> f64
+    Ud2df      ;; unsigned i64 -> f64
+  )
+)
+
+;; Single-precision float ALU operations.
+(type SfAluOp
+  (enum
+    Add    ;; Rd = sfadd(Rs, Rt)
+    Sub    ;; Rd = sfsub(Rs, Rt)
+    Mul    ;; Rd = sfmpy(Rs, Rt)
+    Min    ;; Rd = sfmin(Rs, Rt)
+    Max    ;; Rd = sfmax(Rs, Rt)
+  )
+)
+
+;; Single-precision float compare operations.
+(type SfCmpOp
+  (enum
+    Eq     ;; Pd = sfcmp.eq(Rs, Rt)
+    Gt     ;; Pd = sfcmp.gt(Rs, Rt)
+    Ge     ;; Pd = sfcmp.ge(Rs, Rt)
+    Uo     ;; Pd = sfcmp.uo(Rs, Rt) (unordered)
+  )
+)
+
+;; Single-precision float conversion operations.
+(type SfConvertOp
+  (enum
+    W2sf       ;; Rd = convert_w2sf(Rs) — signed int to float
+    Uw2sf      ;; Rd = convert_uw2sf(Rs) — unsigned int to float
+    Sf2w       ;; Rd = convert_sf2w(Rs) — float to signed int (round)
+    Sf2wChop   ;; Rd = convert_sf2w_chop(Rs) — float to signed int (truncate)
+    Sf2uw      ;; Rd = convert_sf2uw(Rs) — float to unsigned int (round)
+    Sf2uwChop  ;; Rd = convert_sf2uw_chop(Rs) — float to unsigned int (truncate)
+  )
+)
+
+;; ALU operations for register-register forms.
+(type AluOp
+  (enum
+    Add
+    Sub
+    And
+    Or
+    Xor
+    Asl    ;; Arithmetic shift left
+    Asr    ;; Arithmetic shift right
+    Lsr    ;; Logical shift right
+    Mul
+    Min
+    Max
+    Minu
+    Maxu
+  )
+)
+
+;; ALU operations for register-immediate forms.
+;;
+;; Note: there is no `Xor` variant. Hexagon has no native Xor-immediate
+;; instruction (validated against `hexagon-llvm-mc`; the assembler rejects
+;; `xor(Rs,#imm)` syntax outright).
+(type AluOpImm
+  (enum
+    Add
+    And
+    Or
+    Asl
+    Asr
+    Lsr
+  )
+)
+
+;; Load operations.
+(type LoadOp
+  (enum
+    ;; Load byte (8-bit), zero-extend.
+    Lb
+    ;; Load byte (8-bit), sign-extend.
+    LbSext
+    ;; Load halfword (16-bit), zero-extend.
+    Lh
+    ;; Load halfword (16-bit), sign-extend.
+    LhSext
+    ;; Load word (32-bit).
+    Lw
+  )
+)
+
+;; Store operations.
+(type StoreOp
+  (enum
+    ;; Store byte (8-bit).
+    Sb
+    ;; Store halfword (16-bit).
+    Sh
+    ;; Store word (32-bit).
+    Sw
+  )
+)
+
+;; Compare operations.
+(type CmpOp
+  (enum
+    Eq
+    Gt
+    Gtu
+    Lt
+    Ltu
+  )
+)
+
+;;;; Helpers
+
+;; Constructor for emitting a mov instruction.
+(decl hex_mov (Type Reg) Reg)
+(rule (hex_mov ty src)
+      (let ((dst WritableReg (temp_writable_reg ty))
+            (_ Unit (emit (MInst.Mov dst src ty))))
+        dst))
+
+;; Helper: emit instruction and return the register.
+(decl hex_alu_rrr (AluOp Reg Reg) Reg)
+(rule (hex_alu_rrr op rs rt)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.AluRRR op dst rs rt))))
+        dst))
+
+(decl hex_alu_rri (AluOpImm Reg i32) Reg)
+(rule (hex_alu_rri op rs imm)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.AluRRI op dst rs imm))))
+        dst))
+
+(decl hex_load_imm (i32) Reg)
+(rule (hex_load_imm imm)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.LoadImm dst imm))))
+        dst))
+
+(decl hex_load (LoadOp AMode) Reg)
+(rule (hex_load op mem)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Load op dst mem))))
+        dst))
+
+(decl hex_cmp_rr (CmpOp Reg Reg) Reg)
+(rule (hex_cmp_rr op rs rt)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.CmpRR op dst rs rt))))
+        dst))
+
+(decl hex_extend (Reg bool u8 u8) Reg)
+(rule (hex_extend rn signed from_bits to_bits)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Extend dst rn signed from_bits to_bits))))
+        dst))
+
+(decl hex_bit_not (Reg) Reg)
+(rule (hex_bit_not rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.BitNot dst rs))))
+        dst))
+
+(decl hex_neg (Reg) Reg)
+(rule (hex_neg rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Neg dst rs))))
+        dst))
+
+;; Helper: emit a store.
+(decl hex_store (StoreOp AMode Reg) SideEffectNoResult)
+(rule (hex_store op mem src)
+      (SideEffectNoResult.Inst (MInst.Store op mem src)))
+
+;; Convert IntCC to a comparison instruction.
+(decl hex_icmp (IntCC Reg Reg) Reg)
+(rule (hex_icmp (IntCC.Equal) rs rt)
+      (hex_cmp_rr (CmpOp.Eq) rs rt))
+(rule (hex_icmp (IntCC.NotEqual) rs rt)
+      (hex_bit_not (hex_cmp_rr (CmpOp.Eq) rs rt)))
+(rule (hex_icmp (IntCC.SignedGreaterThan) rs rt)
+      (hex_cmp_rr (CmpOp.Gt) rs rt))
+(rule (hex_icmp (IntCC.SignedLessThan) rs rt)
+      (hex_cmp_rr (CmpOp.Lt) rs rt))
+(rule (hex_icmp (IntCC.UnsignedGreaterThan) rs rt)
+      (hex_cmp_rr (CmpOp.Gtu) rs rt))
+(rule (hex_icmp (IntCC.UnsignedLessThan) rs rt)
+      (hex_cmp_rr (CmpOp.Ltu) rs rt))
+;; GTE/LTE handled by swapping operands.
+(rule (hex_icmp (IntCC.SignedGreaterThanOrEqual) rs rt)
+      (hex_bit_not (hex_cmp_rr (CmpOp.Lt) rs rt)))
+(rule (hex_icmp (IntCC.SignedLessThanOrEqual) rs rt)
+      (hex_bit_not (hex_cmp_rr (CmpOp.Gt) rs rt)))
+(rule (hex_icmp (IntCC.UnsignedGreaterThanOrEqual) rs rt)
+      (hex_bit_not (hex_cmp_rr (CmpOp.Ltu) rs rt)))
+(rule (hex_icmp (IntCC.UnsignedLessThanOrEqual) rs rt)
+      (hex_bit_not (hex_cmp_rr (CmpOp.Gtu) rs rt)))
+
+;; Count leading zeros helper.
+(decl hex_clz (Reg) Reg)
+(rule (hex_clz rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Clz dst rs))))
+        dst))
+
+;; Count trailing zeros helper.
+(decl hex_ctz (Reg) Reg)
+(rule (hex_ctz rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Ctz dst rs))))
+        dst))
+
+;; Population count helper.
+(decl hex_popcnt (Reg) Reg)
+(rule (hex_popcnt rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Popcnt dst rs))))
+        dst))
+
+;; Bit reverse helper.
+(decl hex_brev (Reg) Reg)
+(rule (hex_brev rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Brev dst rs))))
+        dst))
+
+;; Byte swap helper.
+(decl hex_bswap (Reg) Reg)
+(rule (hex_bswap rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Bswap dst rs))))
+        dst))
+
+;;;; Widening multiply helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; 32×32→64 signed multiply: returns (lo, hi) pair as ValueRegs.
+(decl hex_smul64 (Reg Reg) ValueRegs)
+(rule (hex_smul64 rs rt)
+      (let ((rd_lo WritableReg (temp_writable_reg $I32))
+            (rd_hi WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Mpy64 true rd_lo rd_hi rs rt))))
+        (value_regs rd_lo rd_hi)))
+
+;; 32×32→64 unsigned multiply: returns (lo, hi) pair as ValueRegs.
+(decl hex_umul64 (Reg Reg) ValueRegs)
+(rule (hex_umul64 rs rt)
+      (let ((rd_lo WritableReg (temp_writable_reg $I32))
+            (rd_hi WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Mpy64 false rd_lo rd_hi rs rt))))
+        (value_regs rd_lo rd_hi)))
+
+;;;; Float helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Single-precision ALU: Rd = sfop(Rs, Rt).
+(decl hex_sf_alu (SfAluOp Reg Reg) Reg)
+(rule (hex_sf_alu op rs rt)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.SfAlu op dst rs rt))))
+        dst))
+
+;; Single-precision compare: returns 0 or 1 in GPR.
+(decl hex_sf_cmp (SfCmpOp Reg Reg) Reg)
+(rule (hex_sf_cmp op rs rt)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.SfCmp op dst rs rt))))
+        dst))
+
+;; Single-precision conversion.
+(decl hex_sf_convert (SfConvertOp Reg) Reg)
+(rule (hex_sf_convert op rs)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.SfConvert op dst rs))))
+        dst))
+
+;;;; Division helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Unsigned 32-bit division: returns quotient.
+(decl hex_udiv32 (Reg Reg) Reg)
+(rule (hex_udiv32 num denom)
+      (let ((rd_quot WritableReg (temp_writable_reg $I32))
+            (rd_rem WritableReg (temp_writable_reg $I32))
+            (tmp1 WritableReg (temp_writable_reg $I32))
+            (tmp2 WritableReg (temp_writable_reg $I32))
+            (tmp3 WritableReg (temp_writable_reg $I32))
+            (tmp4 WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Udiv32 rd_quot rd_rem num denom tmp1 tmp2 tmp3 tmp4))))
+        rd_quot))
+
+;; Unsigned 32-bit remainder: returns remainder.
+(decl hex_urem32 (Reg Reg) Reg)
+(rule (hex_urem32 num denom)
+      (let ((rd_quot WritableReg (temp_writable_reg $I32))
+            (rd_rem WritableReg (temp_writable_reg $I32))
+            (tmp1 WritableReg (temp_writable_reg $I32))
+            (tmp2 WritableReg (temp_writable_reg $I32))
+            (tmp3 WritableReg (temp_writable_reg $I32))
+            (tmp4 WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.Udiv32 rd_quot rd_rem num denom tmp1 tmp2 tmp3 tmp4))))
+        rd_rem))
+
+;; Signed absolute value using: abs(x) = (x ^ sign) - sign
+;; where sign = asr(x, 31). Works correctly for all values.
+(decl hex_sabs (Reg) Reg)
+(rule (hex_sabs x)
+      (let ((sign Reg (hex_alu_rri (AluOpImm.Asr) x 31)))
+        (hex_alu_rrr (AluOp.Sub) (hex_alu_rrr (AluOp.Xor) x sign) sign)))
+
+;;;; AMode construction ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Create a RegOffset AMode from a register and immediate offset.
+(decl gen_reg_offset_amode (Reg i32) AMode)
+(extern constructor gen_reg_offset_amode gen_reg_offset_amode)
+
+;; Create a stack slot AMode from a StackSlot and offset.
+(decl gen_stack_slot_amode (StackSlot i64) AMode)
+(extern constructor gen_stack_slot_amode gen_stack_slot_amode)
+
+;; Create an AMode from a Value (address) and Offset32.
+;; This is the main entry point for address construction in lowering rules.
+(decl hex_amode (Value Offset32) AMode)
+(rule (hex_amode addr offset)
+      (gen_reg_offset_amode addr offset))
+
+;; Create an AMode with an additional +4 byte offset (for loading/storing
+;; the high half of a 64-bit value).
+(decl hex_amode_offset4 (Value Offset32) AMode)
+(extern constructor hex_amode_offset4 hex_amode_offset4)
+
+;; Get the stack address for a stack slot.
+(decl gen_stack_addr (StackSlot Offset32) Reg)
+(extern constructor gen_stack_addr gen_stack_addr)
+
+;;;; Load/store type helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Select the right load op for a type.
+(decl pure hex_load_op (Type) LoadOp)
+(rule (hex_load_op $I8) (LoadOp.Lb))
+(rule (hex_load_op $I16) (LoadOp.Lh))
+(rule (hex_load_op $I32) (LoadOp.Lw))
+
+;; Select the right store op for a type.
+(decl pure hex_store_op (Type) StoreOp)
+(rule (hex_store_op $I8) (StoreOp.Sb))
+(rule (hex_store_op $I16) (StoreOp.Sh))
+(rule (hex_store_op $I32) (StoreOp.Sw))
+
+;;;; Call helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Create call info for a direct call.
+(decl gen_call_info (Sig ExternalName CallArgList CallRetList OptionTryCallInfo bool) BoxCallInfo)
+(extern constructor gen_call_info gen_call_info)
+
+;; Create call info for an indirect call.
+(decl gen_call_ind_info (Sig Reg CallArgList CallRetList OptionTryCallInfo) BoxCallIndInfo)
+(extern constructor gen_call_ind_info gen_call_ind_info)
+
+;; Create call info for a tail call (return_call).
+(decl gen_return_call_info (Sig ExternalName CallArgList) BoxReturnCallInfo)
+(extern constructor gen_return_call_info gen_return_call_info)
+
+;; Create call info for an indirect tail call (return_call_ind).
+(decl gen_return_call_ind_info (Sig Reg CallArgList) BoxReturnCallIndInfo)
+(extern constructor gen_return_call_ind_info gen_return_call_ind_info)
+
+;; Helper for creating MInst.Call instructions.
+(decl call_impl (BoxCallInfo) SideEffectNoResult)
+(rule (call_impl info)
+      (SideEffectNoResult.Inst (MInst.Call info)))
+
+;; Helper for creating MInst.CallInd instructions.
+(decl call_ind_impl (BoxCallIndInfo) SideEffectNoResult)
+(rule (call_ind_impl info)
+      (SideEffectNoResult.Inst (MInst.CallInd info)))
+
+;; Helper for creating MInst.ReturnCall instructions.
+(decl return_call_impl (BoxReturnCallInfo) SideEffectNoResult)
+(rule (return_call_impl info)
+      (SideEffectNoResult.Inst (MInst.ReturnCall info)))
+
+;; Helper for creating MInst.ReturnCallInd instructions.
+(decl return_call_ind_impl (BoxReturnCallIndInfo) SideEffectNoResult)
+(rule (return_call_ind_impl info)
+      (SideEffectNoResult.Inst (MInst.ReturnCallInd info)))
+
+;;;; Special register helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Get the frame pointer PReg.
+(decl fp_preg () PReg)
+(extern constructor fp_preg fp_preg)
+
+;; Get the stack pointer PReg.
+(decl sp_preg () PReg)
+(extern constructor sp_preg sp_preg)
+
+;; Get the link register PReg.
+(decl lr_preg () PReg)
+(extern constructor lr_preg lr_preg)
+
+;; Move from a physical register to a virtual register.
+(decl hex_mov_from_preg (PReg) Reg)
+(rule (hex_mov_from_preg preg)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.MovFromPReg dst preg))))
+        dst))
+
+;;;; Label address helper ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Create an AMode from a MachLabel.
+(decl gen_label_amode (MachLabel) AMode)
+(extern constructor gen_label_amode gen_label_amode)
+
+;; Get the address of a label into a register.
+(decl hex_label_address (MachLabel) Reg)
+(rule (hex_label_address label)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.LoadAddr dst (gen_label_amode label)))))
+        dst))
+
+;;;; Trap helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Emit an unconditional trap (undefined instruction).
+(decl hex_udf (TrapCode) SideEffectNoResult)
+(rule (hex_udf code)
+      (SideEffectNoResult.Inst (MInst.Udf code)))
+
+;; Emit a TrapIf: compare two regs and trap if condition holds.
+(decl hex_trapif (IntCC Reg Reg TrapCode) SideEffectNoResult)
+(rule (hex_trapif cc rs rt trap_code)
+      (SideEffectNoResult.Inst (MInst.TrapIf rs rt cc trap_code)))
+
+;;;; Double-precision float helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Double-precision ALU: returns (rd_lo, rd_hi) pair.
+(decl hex_df_alu (DfAluOp Reg Reg Reg Reg) ValueRegs)
+(rule (hex_df_alu op rs_lo rs_hi rt_lo rt_hi)
+      (let ((rd_lo WritableReg (temp_writable_reg $I32))
+            (rd_hi WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.DfAlu op rd_lo rd_hi rs_lo rs_hi rt_lo rt_hi))))
+        (value_regs rd_lo rd_hi)))
+
+;; Double-precision multiply: returns (rd_lo, rd_hi) pair.
+(decl hex_df_mul (Reg Reg Reg Reg) ValueRegs)
+(rule (hex_df_mul rs_lo rs_hi rt_lo rt_hi)
+      (let ((rd_lo WritableReg (temp_writable_reg $I32))
+            (rd_hi WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.DfMul rd_lo rd_hi rs_lo rs_hi rt_lo rt_hi))))
+        (value_regs rd_lo rd_hi)))
+
+;; Double-precision compare: returns 0 or 1 in GPR.
+(decl hex_df_cmp (DfCmpOp Reg Reg Reg Reg) Reg)
+(rule (hex_df_cmp op rs_lo rs_hi rt_lo rt_hi)
+      (let ((rd WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.DfCmp op rd rs_lo rs_hi rt_lo rt_hi))))
+        rd))
+
+;; Convert GPR to pair: returns (rd_lo, rd_hi).
+(decl hex_convert_gpr_to_pair (GprToPairConvertOp Reg) ValueRegs)
+(rule (hex_convert_gpr_to_pair op rs)
+      (let ((rd_lo WritableReg (temp_writable_reg $I32))
+            (rd_hi WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.ConvertGprToPair op rd_lo rd_hi rs))))
+        (value_regs rd_lo rd_hi)))
+
+;; Convert pair to GPR: returns single register.
+(decl hex_convert_pair_to_gpr (PairToGprConvertOp Reg Reg) Reg)
+(rule (hex_convert_pair_to_gpr op rs_lo rs_hi)
+      (let ((rd WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.ConvertPairToGpr op rd rs_lo rs_hi))))
+        rd))
+
+;; Convert pair to pair: returns (rd_lo, rd_hi).
+(decl hex_convert_pair_to_pair (PairToPairConvertOp Reg Reg) ValueRegs)
+(rule (hex_convert_pair_to_pair op rs_lo rs_hi)
+      (let ((rd_lo WritableReg (temp_writable_reg $I32))
+            (rd_hi WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.ConvertPairToPair op rd_lo rd_hi rs_lo rs_hi))))
+        (value_regs rd_lo rd_hi)))
+
+;; Single-precision float division: Rd = Rs / Rt.
+(decl hex_sf_div (Reg Reg) Reg)
+(rule (hex_sf_div rs rt)
+      (let ((rd WritableReg (temp_writable_reg $I32))
+            (tmp1 WritableReg (temp_writable_reg $I32))
+            (tmp2 WritableReg (temp_writable_reg $I32))
+            (tmp3 WritableReg (temp_writable_reg $I32))
+            (tmp4 WritableReg (temp_writable_reg $I32))
+            (tmp5 WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.SfDiv rd rs rt tmp1 tmp2 tmp3 tmp4 tmp5))))
+        rd))
+
+;; Single-precision float square root: Rd = sqrt(Rs).
+(decl hex_sf_sqrt (Reg) Reg)
+(rule (hex_sf_sqrt rs)
+      (let ((rd WritableReg (temp_writable_reg $I32))
+            (tmp1 WritableReg (temp_writable_reg $I32))
+            (tmp2 WritableReg (temp_writable_reg $I32))
+            (tmp3 WritableReg (temp_writable_reg $I32))
+            (tmp4 WritableReg (temp_writable_reg $I32))
+            (tmp5 WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.SfSqrt rd rs tmp1 tmp2 tmp3 tmp4 tmp5))))
+        rd))
+
+;; ===== HVX Vector Helpers =================================================
+
+;; Vector load: load 16 bytes (v128) from memory.
+(decl hex_vec_load (AMode) Reg)
+(rule (hex_vec_load mem)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecLoad dst mem))))
+        dst))
+
+;; Vector store: store 16 bytes (v128) to memory.
+(decl hex_vec_store (AMode Reg) SideEffectNoResult)
+(rule (hex_vec_store mem src)
+      (SideEffectNoResult.Inst (MInst.VecStore src mem)))
+
+;; Vector ALU: Vd = op(Vu, Vv).
+(decl hex_vec_alu (VecAluOp Reg Reg) Reg)
+(rule (hex_vec_alu op src1 src2)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecAluRR op dst src1 src2))))
+        dst))
+
+;; Vector bitwise NOT.
+(decl hex_vec_not (Reg) Reg)
+(rule (hex_vec_not src)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecBitNot dst src))))
+        dst))
+
+;; Vector splat: broadcast scalar to all lanes.
+(decl hex_vec_splat (VecLaneType Reg) Reg)
+(rule (hex_vec_splat lane_ty src)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecSplat lane_ty dst src))))
+        dst))
+
+;; Vector extract lane: extract a 32-bit word from the vector.
+(decl hex_vec_extract_lane (VecLaneType Reg u8) Reg)
+(rule (hex_vec_extract_lane lane_ty src lane)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.VecExtractLane lane_ty dst src lane))))
+        dst))
+
+;; Vector unary: Vd = op(Vu) (abs, neg).
+(decl hex_vec_unary (VecUnaryOp Reg) Reg)
+(rule (hex_vec_unary op src)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecUnary op dst src))))
+        dst))
+
+;; Vector shift: Vd = op(Vu, Rt) (shift by scalar amount).
+(decl hex_vec_shift (VecShiftOp Reg Reg) Reg)
+(rule (hex_vec_shift op src amt)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecShift op dst src amt))))
+        dst))
+
+;; Vector constant.
+(decl hex_vec_const (u128) Reg)
+(rule (hex_vec_const val)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecConst dst val))))
+        dst))
+
+;; Vector insert lane: insert a scalar into a vector lane.
+(decl hex_vec_insert_lane (VecLaneType Reg Reg u8) Reg)
+(rule (hex_vec_insert_lane lane_ty src_vec src_scalar lane)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecInsertLane lane_ty dst src_vec src_scalar lane))))
+        dst))
+
+;; Vector build from 4 scalar words: Vd = [w0, w1, w2, w3].
+(decl hex_vec_build_4w (Reg Reg Reg Reg) Reg)
+(rule (hex_vec_build_4w w0 w1 w2 w3)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecBuild4W dst w0 w1 w2 w3))))
+        dst))
+
+;; Vector shuffle: permute bytes from two source vectors.
+(decl hex_vec_shuffle (Reg Reg u128) Reg)
+(rule (hex_vec_shuffle src1 src2 mask)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecShuffle dst src1 src2 mask))))
+        dst))
+
+;; Sign-extend halfword (16-bit) to 32-bit.
+(decl hex_sext_h (Reg) Reg)
+(rule (hex_sext_h x)
+      (hex_alu_rri (AluOpImm.Asr) (hex_alu_rri (AluOpImm.Asl) x 16) 16))
+
+;; Sign-extend byte (8-bit) to 32-bit.
+(decl hex_sext_b (Reg) Reg)
+(rule (hex_sext_b x)
+      (hex_alu_rri (AluOpImm.Asr) (hex_alu_rri (AluOpImm.Asl) x 24) 24))
+
+;; Scalar compare returning mask: 0xFFFFFFFF for true, 0 for false.
+;; Caller must ensure sign extension for sub-word signed compares.
+;; All rules are non-recursive (each inlines the base comparison directly).
+(decl hex_icmp_to_mask (IntCC Reg Reg) Reg)
+
+;; Equal: 0 - cmp.eq(x, y)
+(rule (hex_icmp_to_mask (IntCC.Equal) x y)
+      (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Eq) x y)))
+
+;; Not Equal: NOT(0 - cmp.eq(x, y))
+(rule (hex_icmp_to_mask (IntCC.NotEqual) x y)
+      (hex_bit_not (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Eq) x y))))
+
+;; Signed Greater Than: 0 - cmp.gt(x, y)
+(rule (hex_icmp_to_mask (IntCC.SignedGreaterThan) x y)
+      (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gt) x y)))
+
+;; Signed Less Than: 0 - cmp.gt(y, x)
+(rule (hex_icmp_to_mask (IntCC.SignedLessThan) x y)
+      (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gt) y x)))
+
+;; Signed GE: NOT(0 - cmp.gt(y, x))
+(rule (hex_icmp_to_mask (IntCC.SignedGreaterThanOrEqual) x y)
+      (hex_bit_not (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gt) y x))))
+
+;; Signed LE: NOT(0 - cmp.gt(x, y))
+(rule (hex_icmp_to_mask (IntCC.SignedLessThanOrEqual) x y)
+      (hex_bit_not (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gt) x y))))
+
+;; Unsigned Greater Than: 0 - cmp.gtu(x, y)
+(rule (hex_icmp_to_mask (IntCC.UnsignedGreaterThan) x y)
+      (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gtu) x y)))
+
+;; Unsigned Less Than: 0 - cmp.gtu(y, x)
+(rule (hex_icmp_to_mask (IntCC.UnsignedLessThan) x y)
+      (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gtu) y x)))
+
+;; UGE: NOT(0 - cmp.gtu(y, x))
+(rule (hex_icmp_to_mask (IntCC.UnsignedGreaterThanOrEqual) x y)
+      (hex_bit_not (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gtu) y x))))
+
+;; ULE: NOT(0 - cmp.gtu(x, y))
+(rule (hex_icmp_to_mask (IntCC.UnsignedLessThanOrEqual) x y)
+      (hex_bit_not (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) (hex_cmp_rr (CmpOp.Gtu) x y))))
+
+;; Pack two 32-bit halfword masks into one word.
+;; m_lo and m_hi are each 0xFFFFFFFF or 0. Result has 0xFFFF or 0x0000 in each halfword.
+(decl hex_pack_hmasks (Reg Reg) Reg)
+(rule (hex_pack_hmasks m_lo m_hi)
+      (hex_alu_rrr (AluOp.Or)
+        (hex_alu_rri (AluOpImm.And) m_lo 65535)
+        (hex_alu_rri (AluOpImm.Asl) m_hi 16)))
+
+;; Pack four 32-bit byte masks into one word.
+;; m0-m3 are each 0xFFFFFFFF or 0. Result has 0xFF or 0x00 in each byte.
+(decl hex_pack_bmasks (Reg Reg Reg Reg) Reg)
+(rule (hex_pack_bmasks m0 m1 m2 m3)
+      (hex_alu_rrr (AluOp.Or)
+        (hex_alu_rrr (AluOp.Or)
+          (hex_alu_rri (AluOpImm.And) m0 255)
+          (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.And) m1 255) 8))
+        (hex_alu_rrr (AluOp.Or)
+          (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.And) m2 255) 16)
+          (hex_alu_rri (AluOpImm.Asl) m3 24))))
+
+;; Pack two 32-bit values into 4 bytes: b0 = lo & 0xFF, b1 = hi & 0xFF (in low halfword).
+(decl hex_pack_2bytes (Reg Reg) Reg)
+(rule (hex_pack_2bytes lo hi)
+      (hex_alu_rrr (AluOp.Or)
+        (hex_alu_rri (AluOpImm.And) lo 255)
+        (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.And) hi 255) 8)))
+
+;; Replicate low byte of a register to all 4 byte positions in a word.
+;; result = byte | (byte << 8) | (byte << 16) | (byte << 24)
+(decl hex_replicate_byte (Reg) Reg)
+(rule (hex_replicate_byte b)
+      (let ((masked Reg (hex_alu_rri (AluOpImm.And) b 255))
+            (h Reg (hex_alu_rrr (AluOp.Or) masked (hex_alu_rri (AluOpImm.Asl) masked 8))))
+        (hex_alu_rrr (AluOp.Or) h (hex_alu_rri (AluOpImm.Asl) h 16))))
+
+;; Dynamic vector byte extraction: extract byte at dynamic index from vector.
+;; If index >= 16, returns 0 (swizzle semantics).
+;; Implementation: compute word offset, vextractw, then isolate byte.
+(decl hex_vec_dyn_extract_byte (Reg Reg) Reg)
+(rule (hex_vec_dyn_extract_byte vec idx)
+      ;; word_byte_offset = (idx / 4) * 4 = idx & ~3
+      (let ((word_off Reg (hex_alu_rri (AluOpImm.And) idx -4))
+            ;; sub_byte = idx & 3
+            (sub_byte Reg (hex_alu_rri (AluOpImm.And) idx 3))
+            ;; Extract the word
+            (word Reg (hex_vec_extract_lane_dyn vec word_off))
+            ;; Shift right by sub_byte * 8
+            (shift_amt Reg (hex_alu_rri (AluOpImm.Asl) sub_byte 3))
+            (shifted Reg (hex_alu_rrr (AluOp.Lsr) word shift_amt))
+            ;; Mask to byte
+            (byte_val Reg (hex_alu_rri (AluOpImm.And) shifted 255))
+            ;; Zero if index >= 16: mux using cmp.gtu(idx, 15) ? 0 : byte_val
+            (oob Reg (hex_cmp_rr (CmpOp.Gtu) idx (hex_load_imm 15)))
+            ;; oob is 1 if out-of-bounds, 0 otherwise
+            ;; result = byte_val & ~(-oob) = byte_val & (oob - 1)
+            ;; When oob=1: oob-1=0, result=0. When oob=0: oob-1=-1=0xFFFFFFFF, result=byte_val.
+            (mask Reg (hex_alu_rrr (AluOp.Sub) oob (hex_load_imm 1))))
+        (hex_alu_rrr (AluOp.And) byte_val mask)))
+
+;; Dynamic vector word extraction: Rd = vextract(Vu, Rs) where Rs is byte offset.
+(decl hex_vec_extract_lane_dyn (Reg Reg) Reg)
+(rule (hex_vec_extract_lane_dyn vec byte_off)
+      (let ((dst WritableReg (temp_writable_reg $I32))
+            (_ Unit (emit (MInst.VecExtractLaneDyn dst vec byte_off))))
+        dst))
+
+;; Popcount for a single byte (0-255) → 0-8.
+;; Uses: Rd = popcount(Rs) (Hexagon has S2_ct1 / S5_popcountp but simpler:
+;; use the parallel bit-count trick).
+;; v = v - ((v >> 1) & 0x55)
+;; v = (v & 0x33) + ((v >> 2) & 0x33)
+;; v = (v + (v >> 4)) & 0x0F
+(decl hex_popcnt_byte (Reg) Reg)
+(rule (hex_popcnt_byte x)
+      (let ((t1 Reg (hex_alu_rrr (AluOp.Sub) x (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) x 1) 85)))
+            (t2 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rri (AluOpImm.And) t1 51) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) t1 2) 51)))
+            (t3 Reg (hex_alu_rri (AluOpImm.And) (hex_alu_rrr (AluOp.Add) t2 (hex_alu_rri (AluOpImm.Lsr) t2 4)) 15)))
+        t3))
+
+;; Convert boolean (0/1) to mask (0x00000000/0xFFFFFFFF)
+;; result = 0 - val: when val=1 -> -1 = 0xFFFFFFFF, when val=0 -> 0
+(decl hex_bool_to_mask (Reg) Reg)
+(rule (hex_bool_to_mask val)
+      (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) val))
+
+;; Q15 fixed-point saturating multiply for one i16 lane (given as i32):
+;; sat_i16(((a * b) + 0x4000) >> 15)
+(decl hex_q15mulr_sat_h (Reg Reg) Reg)
+(rule (hex_q15mulr_sat_h a b)
+      (let ((prod Reg (hex_alu_rrr (AluOp.Mul) a b))
+            (rounded Reg (hex_alu_rri (AluOpImm.Add) prod 0x4000))
+            (shifted Reg (hex_alu_rri (AluOpImm.Asr) rounded 15))
+            (clamped_lo Reg (hex_alu_rrr (AluOp.Max) shifted (hex_load_imm -32768))))
+        (hex_alu_rrr (AluOp.Min) clamped_lo (hex_load_imm 32767))))

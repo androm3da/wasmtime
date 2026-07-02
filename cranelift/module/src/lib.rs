@@ -49,6 +49,16 @@ pub fn default_libcall_names() -> Box<dyn Fn(ir::LibCall) -> String + Send + Syn
         ir::LibCall::NearestF64 => "nearbyint".to_owned(),
         ir::LibCall::FmaF32 => "fmaf".to_owned(),
         ir::LibCall::FmaF64 => "fma".to_owned(),
+        ir::LibCall::DivF32 => "__divsf3".to_owned(),
+        // "sqrtf" is a libm symbol; bare-metal targets without libm will see
+        // a linker failure here. There is no standard compiler-rt soft-float
+        // sqrt helper, so libm is the only portable option.
+        ir::LibCall::SqrtF32 => "sqrtf".to_owned(),
+        ir::LibCall::AddF64 => "__adddf3".to_owned(),
+        ir::LibCall::SubF64 => "__subdf3".to_owned(),
+        ir::LibCall::MulF64 => "__muldf3".to_owned(),
+        ir::LibCall::DivF64 => "__divdf3".to_owned(),
+        ir::LibCall::SqrtF64 => "sqrt".to_owned(),
         ir::LibCall::Memcpy => "memcpy".to_owned(),
         ir::LibCall::Memset => "memset".to_owned(),
         ir::LibCall::Memmove => "memmove".to_owned(),

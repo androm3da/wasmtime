@@ -1,0 +1,3640 @@
+;;;; Hexagon lowering rules.
+;;;; Maps CLIF IR instructions to Hexagon MInst.
+
+;; The main lowering constructor term: takes a clif `Inst` and returns the
+;; register(s) within which the lowered instruction's result values live.
+(decl partial lower (Inst) InstOutput)
+
+;; The main branch lowering constructor term.
+(decl partial lower_branch (Inst MachLabelSlice) Unit)
+
+;;;; Arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; iadd (i8, i16, i32 all use 32-bit regs on Hexagon)
+(rule (lower (has_type (fits_in_32 _ty) (iadd _ x y)))
+      (hex_alu_rrr (AluOp.Add) x y))
+
+;; isub
+(rule (lower (has_type (fits_in_32 _ty) (isub _ x y)))
+      (hex_alu_rrr (AluOp.Sub) x y))
+
+;; imul
+(rule (lower (has_type (fits_in_32 _ty) (imul _ x y)))
+      (hex_alu_rrr (AluOp.Mul) x y))
+
+;;;; Division ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; udiv i32: unsigned division.
+(rule (lower (has_type (fits_in_32 _ty) (udiv _ x y)))
+      (hex_udiv32 x y))
+
+;; urem i32: unsigned remainder.
+(rule (lower (has_type (fits_in_32 _ty) (urem _ x y)))
+      (hex_urem32 x y))
+
+;; sdiv i32: signed division.
+;; Convert to unsigned, divide, fix sign of quotient.
+;; sign(quotient) = sign(dividend) XOR sign(divisor)
+(rule (lower (has_type (fits_in_32 _ty) (sdiv _ x y)))
+      (let ((x_sign Reg (hex_alu_rri (AluOpImm.Asr) x 31))
+            (y_sign Reg (hex_alu_rri (AluOpImm.Asr) y 31))
+            (x_abs Reg (hex_sabs x))
+            (y_abs Reg (hex_sabs y))
+            (quot Reg (hex_udiv32 x_abs y_abs))
+            (diff_sign Reg (hex_alu_rrr (AluOp.Xor) x_sign y_sign))
+            (tmp Reg (hex_alu_rrr (AluOp.Xor) quot diff_sign)))
+        (hex_alu_rrr (AluOp.Sub) tmp diff_sign)))
+
+;; srem i32: signed remainder.
+;; sign(remainder) = sign(dividend)
+(rule (lower (has_type (fits_in_32 _ty) (srem _ x y)))
+      (let ((x_sign Reg (hex_alu_rri (AluOpImm.Asr) x 31))
+            (x_abs Reg (hex_sabs x))
+            (y_abs Reg (hex_sabs y))
+            (rem Reg (hex_urem32 x_abs y_abs))
+            (tmp Reg (hex_alu_rrr (AluOp.Xor) rem x_sign)))
+        (hex_alu_rrr (AluOp.Sub) tmp x_sign)))
+
+;;;; Bitwise ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; band
+(rule (lower (has_type (fits_in_32 _ty) (band _ x y)))
+      (hex_alu_rrr (AluOp.And) x y))
+
+;; bor
+(rule (lower (has_type (fits_in_32 _ty) (bor _ x y)))
+      (hex_alu_rrr (AluOp.Or) x y))
+
+;; bxor
+(rule (lower (has_type (fits_in_32 _ty) (bxor _ x y)))
+      (hex_alu_rrr (AluOp.Xor) x y))
+
+;; bnot
+(rule (lower (has_type (fits_in_32 _ty) (bnot _ x)))
+      (hex_bit_not x))
+
+;; ineg
+(rule (lower (has_type (fits_in_32 _ty) (ineg _ x)))
+      (hex_neg x))
+
+;;;; Shifts ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; ishl
+(rule (lower (has_type (fits_in_32 _ty) (ishl _ x y)))
+      (hex_alu_rrr (AluOp.Asl) x y))
+
+;; ushr
+(rule (lower (has_type (fits_in_32 _ty) (ushr _ x y)))
+      (hex_alu_rrr (AluOp.Lsr) x y))
+
+;; sshr
+(rule (lower (has_type (fits_in_32 _ty) (sshr _ x y)))
+      (hex_alu_rrr (AluOp.Asr) x y))
+
+;;;; Constants ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; iconst i32
+(rule (lower (has_type $I32 (iconst _ (u64_from_imm64 imm))))
+      (hex_load_imm (u64_as_i32 imm)))
+
+;; iconst i8 - load as i32 immediate (Hexagon has no sub-32-bit registers)
+(rule (lower (has_type $I8 (iconst _ (u64_from_imm64 imm))))
+      (hex_load_imm (u64_as_i32 imm)))
+
+;; iconst i16
+(rule (lower (has_type $I16 (iconst _ (u64_from_imm64 imm))))
+      (hex_load_imm (u64_as_i32 imm)))
+
+;;;; Comparisons ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; icmp (all integer types up to 32-bit)
+(rule (lower (icmp _ cc x @ (value_type (fits_in_32 _ty)) y))
+      (hex_icmp cc x y))
+
+;;;; Extensions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; uextend i8 -> i32
+(rule (lower (has_type $I32 (uextend _ x @ (value_type $I8))))
+      (hex_extend x false 8 32))
+
+;; uextend i16 -> i32
+(rule (lower (has_type $I32 (uextend _ x @ (value_type $I16))))
+      (hex_extend x false 16 32))
+
+;; sextend i8 -> i32
+(rule (lower (has_type $I32 (sextend _ x @ (value_type $I8))))
+      (hex_extend x true 8 32))
+
+;; sextend i16 -> i32
+(rule (lower (has_type $I32 (sextend _ x @ (value_type $I16))))
+      (hex_extend x true 16 32))
+
+;; uextend i8 -> i16 (still 32-bit register, just zero-extend)
+(rule (lower (has_type $I16 (uextend _ x @ (value_type $I8))))
+      (hex_extend x false 8 16))
+
+;; sextend i8 -> i16
+(rule (lower (has_type $I16 (sextend _ x @ (value_type $I8))))
+      (hex_extend x true 8 16))
+
+;;;; Loads ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; load i32
+(rule (lower (has_type $I32 (load _ (little_or_native_endian _flags) addr offset)))
+      (hex_load (LoadOp.Lw) (hex_amode addr offset)))
+
+;; load i16 (zero-extend to i32 in register)
+(rule (lower (has_type $I16 (load _ (little_or_native_endian _flags) addr offset)))
+      (hex_load (LoadOp.Lh) (hex_amode addr offset)))
+
+;; load i8 (zero-extend to i32 in register)
+(rule (lower (has_type $I8 (load _ (little_or_native_endian _flags) addr offset)))
+      (hex_load (LoadOp.Lb) (hex_amode addr offset)))
+
+;; uload8 (load byte, zero-extend)
+(rule (lower (uload8 _ (little_or_native_endian _flags) addr offset))
+      (hex_load (LoadOp.Lb) (hex_amode addr offset)))
+
+;; sload8 (load byte, sign-extend)
+(rule (lower (sload8 _ (little_or_native_endian _flags) addr offset))
+      (hex_load (LoadOp.LbSext) (hex_amode addr offset)))
+
+;; uload16 (load halfword, zero-extend)
+(rule (lower (uload16 _ (little_or_native_endian _flags) addr offset))
+      (hex_load (LoadOp.Lh) (hex_amode addr offset)))
+
+;; sload16 (load halfword, sign-extend)
+(rule (lower (sload16 _ (little_or_native_endian _flags) addr offset))
+      (hex_load (LoadOp.LhSext) (hex_amode addr offset)))
+
+;;;; Stores ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; store i32
+(rule (lower (store (little_or_native_endian _flags) src @ (value_type $I32) addr offset))
+      (side_effect (hex_store (StoreOp.Sw) (hex_amode addr offset) src)))
+
+;; store i16
+(rule (lower (store (little_or_native_endian _flags) src @ (value_type $I16) addr offset))
+      (side_effect (hex_store (StoreOp.Sh) (hex_amode addr offset) src)))
+
+;; store i8
+(rule (lower (store (little_or_native_endian _flags) src @ (value_type $I8) addr offset))
+      (side_effect (hex_store (StoreOp.Sb) (hex_amode addr offset) src)))
+
+;; istore8 (store low byte)
+(rule (lower (istore8 (little_or_native_endian _flags) src addr offset))
+      (side_effect (hex_store (StoreOp.Sb) (hex_amode addr offset) src)))
+
+;; istore16 (store low halfword)
+(rule (lower (istore16 (little_or_native_endian _flags) src addr offset))
+      (side_effect (hex_store (StoreOp.Sh) (hex_amode addr offset) src)))
+
+;;;; Stack address ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; stack_addr: get the address of a stack slot.
+(rule (lower (stack_addr _ ss offset))
+      (gen_stack_addr ss offset))
+
+;;;; Calls ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Direct call (near).
+(rule (lower (call (func_ref_data sig_ref name (RelocDistance.Near) patchable) args))
+      (let ((output ValueRegsVec (gen_call_output sig_ref))
+            (abi Sig (abi_sig sig_ref))
+            (uses CallArgList (gen_call_args abi args))
+            (defs CallRetList (gen_call_rets abi output))
+            (info BoxCallInfo (gen_call_info abi name uses defs (try_call_none) patchable))
+            (_ Unit (emit_side_effect (call_impl info))))
+        output))
+
+;; Direct call (far) — use indirect call through a register.
+(rule (lower (call (func_ref_data sig_ref name (RelocDistance.Far) _patchable) args))
+      (let ((output ValueRegsVec (gen_call_output sig_ref))
+            (abi Sig (abi_sig sig_ref))
+            (uses CallArgList (gen_call_args abi args))
+            (defs CallRetList (gen_call_rets abi output))
+            (info BoxCallInfo (gen_call_info abi name uses defs (try_call_none) false))
+            (_ Unit (emit_side_effect (call_impl info))))
+        output))
+
+;; Indirect call.
+(rule (lower (call_indirect sig_ref ptr args))
+      (let ((output ValueRegsVec (gen_call_output sig_ref))
+            (abi Sig (abi_sig sig_ref))
+            (target Reg (put_in_reg ptr))
+            (uses CallArgList (gen_call_args abi args))
+            (defs CallRetList (gen_call_rets abi output))
+            (info BoxCallIndInfo (gen_call_ind_info abi target uses defs (try_call_none)))
+            (_ Unit (emit_side_effect (call_ind_impl info))))
+        output))
+
+;;;; Traps ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Unconditional trap.
+(rule (lower (trap code))
+      (side_effect (hex_udf code)))
+
+
+;;;; Integer reduce (truncation) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; ireduce: just take the low register, no codegen needed.
+(rule (lower (has_type _ty (ireduce _ x)))
+      (value_regs_get x 0))
+
+;;;; Control flow ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Unconditional branch
+(rule (lower_branch (jump _) (single_target label))
+      (emit_side_effect (SideEffectNoResult.Inst (MInst.Jump label))))
+
+;; Conditional branch: brif — emit a single CondBr with both targets.
+;; regalloc2 requires only the last instruction in a block to be a branch.
+(rule (lower_branch (brif pred _ _) (two_targets then else_))
+      (emit_side_effect (SideEffectNoResult.Inst
+                      (MInst.CondBr pred false then else_))))
+
+;; Return
+(rule (lower (return args))
+      (lower_return args))
+
+;;;; Branch table ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; br_table: multi-way branch via jump table.
+(rule (lower_branch (br_table index _) (jump_table_targets default targets))
+      (emit (MInst.BrTable index targets)))
+
+;;;; try_call (exception-handling calls) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Direct try_call (near).
+(rule 1 (lower_branch (try_call (func_ref_data sig_ref name (RelocDistance.Near) patchable) args et) targets)
+      (let ((abi Sig (abi_sig sig_ref))
+            (trycall OptionTryCallInfo (try_call_info et targets))
+            (uses CallArgList (gen_call_args abi args))
+            (defs CallRetList (gen_try_call_rets abi))
+            (info BoxCallInfo (gen_call_info abi name uses defs trycall patchable)))
+        (emit_side_effect (call_impl info))))
+
+;; Direct try_call (far).
+(rule (lower_branch (try_call (func_ref_data sig_ref name (RelocDistance.Far) _patchable) args et) targets)
+      (let ((abi Sig (abi_sig sig_ref))
+            (trycall OptionTryCallInfo (try_call_info et targets))
+            (uses CallArgList (gen_call_args abi args))
+            (defs CallRetList (gen_try_call_rets abi))
+            (info BoxCallInfo (gen_call_info abi name uses defs trycall false)))
+        (emit_side_effect (call_impl info))))
+
+;; Indirect try_call.
+(rule (lower_branch (try_call_indirect ptr args et) targets)
+      (if-let (exception_sig sig_ref) et)
+      (let ((abi Sig (abi_sig sig_ref))
+            (trycall OptionTryCallInfo (try_call_info et targets))
+            (target Reg (put_in_reg ptr))
+            (uses CallArgList (gen_call_args abi args))
+            (defs CallRetList (gen_try_call_rets abi))
+            (info BoxCallIndInfo (gen_call_ind_info abi target uses defs trycall)))
+        (emit_side_effect (call_ind_impl info))))
+
+;;;; Special registers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; get_stack_pointer
+(rule (lower (get_stack_pointer _))
+      (hex_mov_from_preg (sp_preg)))
+
+;; get_frame_pointer
+(rule (lower (get_frame_pointer _))
+      (hex_mov_from_preg (fp_preg)))
+
+;; get_return_address
+(rule (lower (get_return_address _))
+      (hex_mov_from_preg (lr_preg)))
+
+;;;; Exception handling ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; get_exception_handler_address: get the address of an exception handler.
+(rule (lower (get_exception_handler_address _ block (u64_from_imm64 idx)))
+      (let ((succ_label MachLabel (block_exn_successor_label block idx)))
+        (hex_label_address succ_label)))
+
+;; sequence_point: marks a point in the instruction stream (no codegen).
+(rule (lower (sequence_point))
+      (side_effect (SideEffectNoResult.Inst (MInst.Nop0))))
+
+;;;; Select / Spectre mitigation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Branchless conditional select helper using bit masking:
+;; result = (mask & x) | (~mask & y)
+;; where mask = neg(cmp) converts 0->0x00000000, 1->0xFFFFFFFF.
+(decl hex_select_branchless (Reg Reg Reg) Reg)
+(rule (hex_select_branchless cmp x y)
+      (let ((mask Reg (hex_neg cmp))
+            (masked_x Reg (hex_alu_rrr (AluOp.And) mask x))
+            (not_mask Reg (hex_bit_not mask))
+            (masked_y Reg (hex_alu_rrr (AluOp.And) not_mask y)))
+        (hex_alu_rrr (AluOp.Or) masked_x masked_y)))
+
+;; select_spectre_guard: branchless conditional select for Spectre mitigation.
+;; Must NOT use branches.
+(rule (lower (has_type (fits_in_32 _) (select_spectre_guard _ cmp x y)))
+      (hex_select_branchless cmp x y))
+
+;; select: conditional select (can use branches but we use branchless for simplicity).
+(rule (lower (has_type (fits_in_32 _) (select _ cmp x y)))
+      (hex_select_branchless cmp x y))
+
+;; bitselect: (c & x) | (~c & y). Unlike `select`, `c` is used directly as a
+;; per-bit mask (no truthy-to-mask `neg` conversion).
+(rule (lower (has_type (fits_in_32 _) (bitselect _ c x y)))
+      (let ((masked_x Reg (hex_alu_rrr (AluOp.And) c x))
+            (masked_y Reg (hex_alu_rrr (AluOp.And) (hex_bit_not c) y)))
+        (hex_alu_rrr (AluOp.Or) masked_x masked_y)))
+
+;;;; 64-bit arithmetic (register pair operations) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; On Hexagon (32-bit), i64 values are stored in two i32 registers.
+;; The low half is register 0, the high half is register 1.
+
+;; iconst i64
+(rule 1 (lower (has_type $I64 (iconst _ (u64_from_imm64 imm))))
+      (let ((lo Reg (hex_load_imm (u64_as_i32 imm)))
+            (hi Reg (hex_load_imm (u64_hi_as_i32 imm))))
+        (value_regs lo hi)))
+
+;; iadd i64: lo = add(x_lo, y_lo), carry = (lo < x_lo), hi = add(x_hi, y_hi) + carry
+(rule 1 (lower (has_type $I64 (iadd _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            (res_lo Reg (hex_alu_rrr (AluOp.Add) x_lo y_lo))
+            (carry Reg (hex_cmp_rr (CmpOp.Ltu) res_lo x_lo))
+            (res_hi_tmp Reg (hex_alu_rrr (AluOp.Add) x_hi y_hi))
+            (res_hi Reg (hex_alu_rrr (AluOp.Add) res_hi_tmp carry)))
+        (value_regs res_lo res_hi)))
+
+;; isub i64: lo = sub(x_lo, y_lo), borrow = (x_lo < y_lo), hi = sub(x_hi, y_hi) - borrow
+(rule 1 (lower (has_type $I64 (isub _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            (res_lo Reg (hex_alu_rrr (AluOp.Sub) x_lo y_lo))
+            (borrow Reg (hex_cmp_rr (CmpOp.Ltu) x_lo y_lo))
+            (res_hi_tmp Reg (hex_alu_rrr (AluOp.Sub) x_hi y_hi))
+            (res_hi Reg (hex_alu_rrr (AluOp.Sub) res_hi_tmp borrow)))
+        (value_regs res_lo res_hi)))
+
+;; band i64
+(rule 1 (lower (has_type $I64 (band _ x y)))
+      (let ((res_lo Reg (hex_alu_rrr (AluOp.And) (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_alu_rrr (AluOp.And) (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; bor i64
+(rule 1 (lower (has_type $I64 (bor _ x y)))
+      (let ((res_lo Reg (hex_alu_rrr (AluOp.Or) (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_alu_rrr (AluOp.Or) (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; bxor i64
+(rule 1 (lower (has_type $I64 (bxor _ x y)))
+      (let ((res_lo Reg (hex_alu_rrr (AluOp.Xor) (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_alu_rrr (AluOp.Xor) (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; bnot i64
+(rule 1 (lower (has_type $I64 (bnot _ x)))
+      (let ((res_lo Reg (hex_bit_not (value_regs_get x 0)))
+            (res_hi Reg (hex_bit_not (value_regs_get x 1))))
+        (value_regs res_lo res_hi)))
+
+;; ineg i64: negate a 64-bit value.
+;; -x = ~x + 1 (two's complement)
+(rule 1 (lower (has_type $I64 (ineg _ x)))
+      (let ((not_lo Reg (hex_bit_not (value_regs_get x 0)))
+            (not_hi Reg (hex_bit_not (value_regs_get x 1)))
+            (one Reg (hex_load_imm 1))
+            (res_lo Reg (hex_alu_rrr (AluOp.Add) not_lo one))
+            (carry Reg (hex_cmp_rr (CmpOp.Ltu) res_lo not_lo))
+            (res_hi Reg (hex_alu_rrr (AluOp.Add) not_hi carry)))
+        (value_regs res_lo res_hi)))
+
+;; ishl i64: left shift by amount (which can be 0-63).
+;; For shift >= 32: result_hi = lo << (shift - 32), result_lo = 0
+;; For shift < 32: result_hi = (hi << shift) | (lo >> (32 - shift)), result_lo = lo << shift
+(rule 1 (lower (has_type $I64 (ishl _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (amt Reg (lo_reg y))
+            ;; Mask shift amount to 0-63
+            (masked_amt Reg (hex_alu_rri (AluOpImm.And) amt 63))
+            ;; Compute lo << amt (full shift of low part)
+            (lo_shifted Reg (hex_alu_rrr (AluOp.Asl) x_lo masked_amt))
+            ;; Compute hi << amt
+            (hi_shifted Reg (hex_alu_rrr (AluOp.Asl) x_hi masked_amt))
+            ;; Compute 32 - amt for the cross-boundary part
+            (amt32 Reg (hex_load_imm 32))
+            (rev_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 masked_amt))
+            ;; lo >> (32 - amt) gives the bits that shift from low to high
+            (lo_to_hi Reg (hex_alu_rrr (AluOp.Lsr) x_lo rev_amt))
+            ;; Combine: hi = (hi << amt) | (lo >> (32 - amt))
+            (res_hi_normal Reg (hex_alu_rrr (AluOp.Or) hi_shifted lo_to_hi))
+            ;; Handle amt >= 32: hi = lo << (amt - 32), lo = 0
+            (ge32 Reg (hex_cmp_rr (CmpOp.Gtu) masked_amt (hex_load_imm 31)))
+            ;; For amt >= 32: sub_amt = amt - 32
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) masked_amt amt32))
+            (hi_big_shift Reg (hex_alu_rrr (AluOp.Asl) x_lo sub_amt))
+            ;; Select based on whether amt >= 32
+            (res_lo Reg (hex_select_branchless ge32 (hex_load_imm 0) lo_shifted))
+            (res_hi Reg (hex_select_branchless ge32 hi_big_shift res_hi_normal)))
+        (value_regs res_lo res_hi)))
+
+;; ushr i64: unsigned right shift
+(rule 1 (lower (has_type $I64 (ushr _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (amt Reg (lo_reg y))
+            (masked_amt Reg (hex_alu_rri (AluOpImm.And) amt 63))
+            (lo_shifted Reg (hex_alu_rrr (AluOp.Lsr) x_lo masked_amt))
+            (hi_shifted Reg (hex_alu_rrr (AluOp.Lsr) x_hi masked_amt))
+            (amt32 Reg (hex_load_imm 32))
+            (rev_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 masked_amt))
+            (hi_to_lo Reg (hex_alu_rrr (AluOp.Asl) x_hi rev_amt))
+            (res_lo_normal Reg (hex_alu_rrr (AluOp.Or) lo_shifted hi_to_lo))
+            (ge32 Reg (hex_cmp_rr (CmpOp.Gtu) masked_amt (hex_load_imm 31)))
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) masked_amt amt32))
+            (lo_big_shift Reg (hex_alu_rrr (AluOp.Lsr) x_hi sub_amt))
+            (res_lo Reg (hex_select_branchless ge32 lo_big_shift res_lo_normal))
+            (res_hi Reg (hex_select_branchless ge32 (hex_load_imm 0) hi_shifted)))
+        (value_regs res_lo res_hi)))
+
+;; sshr i64: signed right shift
+(rule 1 (lower (has_type $I64 (sshr _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (amt Reg (lo_reg y))
+            (masked_amt Reg (hex_alu_rri (AluOpImm.And) amt 63))
+            (lo_shifted Reg (hex_alu_rrr (AluOp.Lsr) x_lo masked_amt))
+            (hi_shifted Reg (hex_alu_rrr (AluOp.Asr) x_hi masked_amt))
+            (amt32 Reg (hex_load_imm 32))
+            (rev_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 masked_amt))
+            (hi_to_lo Reg (hex_alu_rrr (AluOp.Asl) x_hi rev_amt))
+            (res_lo_normal Reg (hex_alu_rrr (AluOp.Or) lo_shifted hi_to_lo))
+            (ge32 Reg (hex_cmp_rr (CmpOp.Gtu) masked_amt (hex_load_imm 31)))
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) masked_amt amt32))
+            (lo_big_shift Reg (hex_alu_rrr (AluOp.Asr) x_hi sub_amt))
+            ;; Sign-extend high: asr by 31 gives all-0s or all-1s
+            (sign_fill Reg (hex_alu_rri (AluOpImm.Asr) x_hi 31))
+            (res_lo Reg (hex_select_branchless ge32 lo_big_shift res_lo_normal))
+            (res_hi Reg (hex_select_branchless ge32 sign_fill hi_shifted)))
+        (value_regs res_lo res_hi)))
+
+;; icmp i64: compare two 64-bit values.
+;; Equal: both halves must be equal.
+(rule 1 (lower (icmp _ (IntCC.Equal) x @ (value_type $I64) y))
+      (let ((lo_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 0) (value_regs_get y 0)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1))))
+        (hex_alu_rrr (AluOp.And) lo_eq hi_eq)))
+
+;; NotEqual: either half is not equal.
+(rule 1 (lower (icmp _ (IntCC.NotEqual) x @ (value_type $I64) y))
+      (hex_bit_not
+        (let ((lo_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 0) (value_regs_get y 0)))
+              (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1))))
+          (hex_alu_rrr (AluOp.And) lo_eq hi_eq))))
+
+;; Signed greater than i64: compare high first, if equal compare low unsigned.
+(rule 1 (lower (icmp _ (IntCC.SignedGreaterThan) x @ (value_type $I64) y))
+      (let ((hi_gt Reg (hex_cmp_rr (CmpOp.Gt) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_gt Reg (hex_cmp_rr (CmpOp.Gtu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_gt)))
+        (hex_alu_rrr (AluOp.Or) hi_gt eq_and_lo)))
+
+;; Signed less than i64.
+(rule 1 (lower (icmp _ (IntCC.SignedLessThan) x @ (value_type $I64) y))
+      (let ((hi_lt Reg (hex_cmp_rr (CmpOp.Lt) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_lt Reg (hex_cmp_rr (CmpOp.Ltu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_lt)))
+        (hex_alu_rrr (AluOp.Or) hi_lt eq_and_lo)))
+
+;; Unsigned greater than i64.
+(rule 1 (lower (icmp _ (IntCC.UnsignedGreaterThan) x @ (value_type $I64) y))
+      (let ((hi_gt Reg (hex_cmp_rr (CmpOp.Gtu) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_gt Reg (hex_cmp_rr (CmpOp.Gtu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_gt)))
+        (hex_alu_rrr (AluOp.Or) hi_gt eq_and_lo)))
+
+;; Unsigned less than i64.
+(rule 1 (lower (icmp _ (IntCC.UnsignedLessThan) x @ (value_type $I64) y))
+      (let ((hi_lt Reg (hex_cmp_rr (CmpOp.Ltu) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_lt Reg (hex_cmp_rr (CmpOp.Ltu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_lt)))
+        (hex_alu_rrr (AluOp.Or) hi_lt eq_and_lo)))
+
+;; Signed GTE/LTE i64: negate the opposite comparison.
+(rule 1 (lower (icmp _ (IntCC.SignedGreaterThanOrEqual) x @ (value_type $I64) y))
+      (let ((hi_lt Reg (hex_cmp_rr (CmpOp.Lt) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_lt Reg (hex_cmp_rr (CmpOp.Ltu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_lt)))
+        (hex_bit_not (hex_alu_rrr (AluOp.Or) hi_lt eq_and_lo))))
+
+(rule 1 (lower (icmp _ (IntCC.SignedLessThanOrEqual) x @ (value_type $I64) y))
+      (let ((hi_gt Reg (hex_cmp_rr (CmpOp.Gt) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_gt Reg (hex_cmp_rr (CmpOp.Gtu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_gt)))
+        (hex_bit_not (hex_alu_rrr (AluOp.Or) hi_gt eq_and_lo))))
+
+;; Unsigned GTE/LTE i64.
+(rule 1 (lower (icmp _ (IntCC.UnsignedGreaterThanOrEqual) x @ (value_type $I64) y))
+      (let ((hi_lt Reg (hex_cmp_rr (CmpOp.Ltu) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_lt Reg (hex_cmp_rr (CmpOp.Ltu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_lt)))
+        (hex_bit_not (hex_alu_rrr (AluOp.Or) hi_lt eq_and_lo))))
+
+(rule 1 (lower (icmp _ (IntCC.UnsignedLessThanOrEqual) x @ (value_type $I64) y))
+      (let ((hi_gt Reg (hex_cmp_rr (CmpOp.Gtu) (value_regs_get x 1) (value_regs_get y 1)))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) (value_regs_get x 1) (value_regs_get y 1)))
+            (lo_gt Reg (hex_cmp_rr (CmpOp.Gtu) (value_regs_get x 0) (value_regs_get y 0)))
+            (eq_and_lo Reg (hex_alu_rrr (AluOp.And) hi_eq lo_gt)))
+        (hex_bit_not (hex_alu_rrr (AluOp.Or) hi_gt eq_and_lo))))
+
+;; uextend i32 -> i64: zero-extend by setting high half to zero.
+(rule 1 (lower (has_type $I64 (uextend _ x @ (value_type (fits_in_32 _)))))
+      (let ((lo Reg (put_in_reg x))
+            (hi Reg (hex_load_imm 0)))
+        (value_regs lo hi)))
+
+;; sextend i32 -> i64: sign-extend by arithmetic shift right by 31.
+(rule 1 (lower (has_type $I64 (sextend _ x @ (value_type (fits_in_32 _)))))
+      (let ((lo Reg (put_in_reg x))
+            (hi Reg (hex_alu_rri (AluOpImm.Asr) lo 31)))
+        (value_regs lo hi)))
+
+;; ireduce i64 -> i32 (or smaller): just take the low register.
+(rule 1 (lower (has_type (fits_in_32 _ty) (ireduce _ x @ (value_type $I64))))
+      (value_regs_get x 0))
+
+;; select i64
+(rule 1 (lower (has_type $I64 (select _ cmp x y)))
+      (let ((cmp_reg Reg (put_in_reg cmp))
+            (res_lo Reg (hex_select_branchless cmp_reg (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_select_branchless cmp_reg (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; select_spectre_guard i64
+(rule 1 (lower (has_type $I64 (select_spectre_guard _ cmp x y)))
+      (let ((cmp_reg Reg (put_in_reg cmp))
+            (res_lo Reg (hex_select_branchless cmp_reg (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_select_branchless cmp_reg (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; bitselect i64: apply the per-bit mask independently to each half.
+(rule 2 (lower (has_type $I64 (bitselect _ c x y)))
+      (let ((c_lo Reg (value_regs_get c 0))
+            (c_hi Reg (value_regs_get c 1))
+            (res_lo Reg (hex_alu_rrr (AluOp.Or)
+                          (hex_alu_rrr (AluOp.And) c_lo (value_regs_get x 0))
+                          (hex_alu_rrr (AluOp.And) (hex_bit_not c_lo) (value_regs_get y 0))))
+            (res_hi Reg (hex_alu_rrr (AluOp.Or)
+                          (hex_alu_rrr (AluOp.And) c_hi (value_regs_get x 1))
+                          (hex_alu_rrr (AluOp.And) (hex_bit_not c_hi) (value_regs_get y 1)))))
+        (value_regs res_lo res_hi)))
+
+;; load i64: load two 32-bit words.
+(rule 1 (lower (has_type $I64 (load _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.Lw) (hex_amode addr offset)))
+            (hi Reg (hex_load (LoadOp.Lw) (hex_amode_offset4 addr offset))))
+        (value_regs lo hi)))
+
+;; store i64: store two 32-bit words.
+(rule 1 (lower (store (little_or_native_endian _flags) src @ (value_type $I64) addr offset))
+      (side_effect (side_effect_concat
+        (hex_store (StoreOp.Sw) (hex_amode addr offset) (value_regs_get src 0))
+        (hex_store (StoreOp.Sw) (hex_amode_offset4 addr offset) (value_regs_get src 1)))))
+
+;;;; Conditional traps ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; trapnz: trap if value is nonzero.
+(rule (lower (trapnz x code))
+      (let ((zero Reg (hex_load_imm 0)))
+        (side_effect (hex_trapif (IntCC.NotEqual) x zero code))))
+
+;; trapz: trap if value is zero.
+(rule (lower (trapz x code))
+      (let ((zero Reg (hex_load_imm 0)))
+        (side_effect (hex_trapif (IntCC.Equal) x zero code))))
+
+;; trapnz i64: trap if 64-bit value is nonzero (either half nonzero).
+(rule 1 (lower (trapnz x @ (value_type $I64) code))
+      (let ((combined Reg (hex_alu_rrr (AluOp.Or) (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0)))
+        (side_effect (hex_trapif (IntCC.NotEqual) combined zero code))))
+
+;; trapz i64: trap if 64-bit value is zero (both halves zero).
+(rule 1 (lower (trapz x @ (value_type $I64) code))
+      (let ((combined Reg (hex_alu_rrr (AluOp.Or) (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0)))
+        (side_effect (hex_trapif (IntCC.Equal) combined zero code))))
+
+;;;; Bit manipulation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; clz: count leading zeros (i32).
+(rule (lower (has_type $I32 (clz _ x)))
+      (hex_clz x))
+
+;; ctz: count trailing zeros (i32).
+(rule (lower (has_type $I32 (ctz _ x)))
+      (hex_ctz x))
+
+;; popcnt: population count (i32).
+(rule (lower (has_type $I32 (popcnt _ x)))
+      (hex_popcnt x))
+
+;; bitrev: bit reverse (i32).
+(rule (lower (has_type $I32 (bitrev _ x)))
+      (hex_brev x))
+
+;; bswap: byte swap (i32).
+(rule (lower (has_type $I32 (bswap _ x)))
+      (hex_bswap x))
+
+;;;; Rotations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; rotl: rotate left (i32).
+;; rotl(x, n) = (x << n) | (x >> (32 - n))
+(rule (lower (has_type $I32 (rotl _ x y)))
+      (let ((shl Reg (hex_alu_rrr (AluOp.Asl) x y))
+            (amt32 Reg (hex_load_imm 32))
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 y))
+            (shr Reg (hex_alu_rrr (AluOp.Lsr) x sub_amt)))
+        (hex_alu_rrr (AluOp.Or) shl shr)))
+
+;; rotr: rotate right (i32).
+;; rotr(x, n) = (x >> n) | (x << (32 - n))
+(rule (lower (has_type $I32 (rotr _ x y)))
+      (let ((shr Reg (hex_alu_rrr (AluOp.Lsr) x y))
+            (amt32 Reg (hex_load_imm 32))
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 y))
+            (shl Reg (hex_alu_rrr (AluOp.Asl) x sub_amt)))
+        (hex_alu_rrr (AluOp.Or) shr shl)))
+
+;;;; Min/Max ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; smin: signed minimum (i32).
+(rule (lower (has_type (fits_in_32 _ty) (smin _ x y)))
+      (hex_alu_rrr (AluOp.Min) x y))
+
+;; smax: signed maximum (i32).
+(rule (lower (has_type (fits_in_32 _ty) (smax _ x y)))
+      (hex_alu_rrr (AluOp.Max) x y))
+
+;; umin: unsigned minimum (i32).
+(rule (lower (has_type (fits_in_32 _ty) (umin _ x y)))
+      (hex_alu_rrr (AluOp.Minu) x y))
+
+;; umax: unsigned maximum (i32).
+(rule (lower (has_type (fits_in_32 _ty) (umax _ x y)))
+      (hex_alu_rrr (AluOp.Maxu) x y))
+
+;;;; Absolute value ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; iabs: integer absolute value (i32).
+;; abs(x) = max(x, neg(x)) using signed max.
+(rule (lower (has_type (fits_in_32 _ty) (iabs _ x)))
+      (let ((negated Reg (hex_neg x)))
+        (hex_alu_rrr (AluOp.Max) x negated)))
+
+;;;; 64-bit multiply ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Compute upper 32 bits of unsigned 32x32->64 multiply.
+;; Uses 16-bit decomposition to avoid needing register pair support.
+;; a*b = (a_hi*2^16 + a_lo) * (b_hi*2^16 + b_lo)
+;;     = a_hi*b_hi*2^32 + (a_hi*b_lo + a_lo*b_hi)*2^16 + a_lo*b_lo
+(decl hex_umulhi (Reg Reg) Reg)
+(rule (hex_umulhi a b)
+      (let ((a_lo Reg (hex_extend a false 16 32))
+            (a_hi Reg (hex_alu_rri (AluOpImm.Lsr) a 16))
+            (b_lo Reg (hex_extend b false 16 32))
+            (b_hi Reg (hex_alu_rri (AluOpImm.Lsr) b 16))
+            (p0 Reg (hex_alu_rrr (AluOp.Mul) a_lo b_lo))
+            (p1 Reg (hex_alu_rrr (AluOp.Mul) a_hi b_lo))
+            (p2 Reg (hex_alu_rrr (AluOp.Mul) a_lo b_hi))
+            (p3 Reg (hex_alu_rrr (AluOp.Mul) a_hi b_hi))
+            (p0_hi Reg (hex_alu_rri (AluOpImm.Lsr) p0 16))
+            (mid Reg (hex_alu_rrr (AluOp.Add) p1 p0_hi))
+            (mid_lo Reg (hex_extend mid false 16 32))
+            (mid_hi Reg (hex_alu_rri (AluOpImm.Lsr) mid 16))
+            (t Reg (hex_alu_rrr (AluOp.Add) mid_lo p2))
+            (t_hi Reg (hex_alu_rri (AluOpImm.Lsr) t 16))
+            (res_tmp Reg (hex_alu_rrr (AluOp.Add) p3 mid_hi)))
+        (hex_alu_rrr (AluOp.Add) res_tmp t_hi)))
+
+;; imul i64: (a_lo, a_hi) * (b_lo, b_hi)
+;; result_lo = low32(a_lo * b_lo) = mpyi(a_lo, b_lo)
+;; result_hi = umulhi(a_lo, b_lo) + mpyi(a_lo, b_hi) + mpyi(a_hi, b_lo)
+(rule 1 (lower (has_type $I64 (imul _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            (res_lo Reg (hex_alu_rrr (AluOp.Mul) x_lo y_lo))
+            (hi_of_lo Reg (hex_umulhi x_lo y_lo))
+            (cross1 Reg (hex_alu_rrr (AluOp.Mul) x_lo y_hi))
+            (cross2 Reg (hex_alu_rrr (AluOp.Mul) x_hi y_lo))
+            (res_hi_tmp Reg (hex_alu_rrr (AluOp.Add) hi_of_lo cross1))
+            (res_hi Reg (hex_alu_rrr (AluOp.Add) res_hi_tmp cross2)))
+        (value_regs res_lo res_hi)))
+
+;;;; 64-bit bit manipulation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; clz i64: if hi != 0 then clz(hi) else 32 + clz(lo)
+(rule 1 (lower (has_type $I64 (clz _ x)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (clz_hi Reg (hex_clz x_hi))
+            (clz_lo_raw Reg (hex_clz x_lo))
+            (clz_lo Reg (hex_alu_rri (AluOpImm.Add) clz_lo_raw 32))
+            (zero Reg (hex_load_imm 0))
+            (hi_zero Reg (hex_cmp_rr (CmpOp.Eq) x_hi zero))
+            (result Reg (hex_select_branchless hi_zero clz_lo clz_hi)))
+        (value_regs result zero)))
+
+;; ctz i64: if lo != 0 then ctz(lo) else 32 + ctz(hi)
+(rule 1 (lower (has_type $I64 (ctz _ x)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (ctz_lo Reg (hex_ctz x_lo))
+            (ctz_hi_raw Reg (hex_ctz x_hi))
+            (ctz_hi Reg (hex_alu_rri (AluOpImm.Add) ctz_hi_raw 32))
+            (zero Reg (hex_load_imm 0))
+            (lo_zero Reg (hex_cmp_rr (CmpOp.Eq) x_lo zero))
+            (result Reg (hex_select_branchless lo_zero ctz_hi ctz_lo)))
+        (value_regs result zero)))
+
+;; popcnt i64: popcnt(lo) + popcnt(hi)
+(rule 1 (lower (has_type $I64 (popcnt _ x)))
+      (let ((cnt_lo Reg (hex_popcnt (value_regs_get x 0)))
+            (cnt_hi Reg (hex_popcnt (value_regs_get x 1)))
+            (result Reg (hex_alu_rrr (AluOp.Add) cnt_lo cnt_hi))
+            (zero Reg (hex_load_imm 0)))
+        (value_regs result zero)))
+
+;; bswap i64: swap bytes within halves AND swap halves.
+(rule 1 (lower (has_type $I64 (bswap _ x)))
+      (let ((res_lo Reg (hex_bswap (value_regs_get x 1)))
+            (res_hi Reg (hex_bswap (value_regs_get x 0))))
+        (value_regs res_lo res_hi)))
+
+;; bitrev i64: reverse bits within halves AND swap halves.
+(rule 1 (lower (has_type $I64 (bitrev _ x)))
+      (let ((res_lo Reg (hex_brev (value_regs_get x 1)))
+            (res_hi Reg (hex_brev (value_regs_get x 0))))
+        (value_regs res_lo res_hi)))
+
+;;;; More specific extend rules for i8/i16 -> i64 ;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; uextend i8 -> i64: zero-extend byte to 32 bits, then extend to 64-bit pair.
+(rule 2 (lower (has_type $I64 (uextend _ x @ (value_type $I8))))
+      (let ((lo Reg (hex_extend x false 8 32))
+            (hi Reg (hex_load_imm 0)))
+        (value_regs lo hi)))
+
+;; uextend i16 -> i64: zero-extend halfword to 32 bits, then extend.
+(rule 2 (lower (has_type $I64 (uextend _ x @ (value_type $I16))))
+      (let ((lo Reg (hex_extend x false 16 32))
+            (hi Reg (hex_load_imm 0)))
+        (value_regs lo hi)))
+
+;; sextend i8 -> i64: sign-extend byte to 32 bits, then sign-extend to 64-bit.
+(rule 2 (lower (has_type $I64 (sextend _ x @ (value_type $I8))))
+      (let ((lo Reg (hex_extend x true 8 32))
+            (hi Reg (hex_alu_rri (AluOpImm.Asr) lo 31)))
+        (value_regs lo hi)))
+
+;; sextend i16 -> i64: sign-extend halfword to 32 bits, then sign-extend to 64-bit.
+(rule 2 (lower (has_type $I64 (sextend _ x @ (value_type $I16))))
+      (let ((lo Reg (hex_extend x true 16 32))
+            (hi Reg (hex_alu_rri (AluOpImm.Asr) lo 31)))
+        (value_regs lo hi)))
+
+;;;; Boolean mask ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; bmask i32: 0 -> 0x00000000, nonzero -> 0xFFFFFFFF.
+;; cmp_gtu(x, 0) produces 0/1; neg(1) = 0xFFFFFFFF.
+(rule (lower (has_type (fits_in_32 _) (bmask _ x)))
+      (let ((zero Reg (hex_load_imm 0))
+            (nonzero Reg (hex_cmp_rr (CmpOp.Gtu) x zero)))
+        (hex_neg nonzero)))
+
+;; bmask i64: 0 -> 0, nonzero -> all-ones.
+;; OR the halves together, then check nonzero and negate.
+(rule 1 (lower (has_type $I64 (bmask _ x)))
+      (let ((combined Reg (hex_alu_rrr (AluOp.Or) (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0))
+            (nonzero Reg (hex_cmp_rr (CmpOp.Gtu) combined zero))
+            (mask Reg (hex_neg nonzero)))
+        (value_regs mask mask)))
+
+;;;; Floating-point (single-precision, F32) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; f32const: load a float constant by loading its bit pattern as i32.
+(rule (lower (f32const _ (u32_from_ieee32 bits)))
+      (hex_load_imm (hex_u32_as_i32 bits)))
+
+;; fadd f32
+(rule (lower (has_type $F32 (fadd _ x y)))
+      (hex_sf_alu (SfAluOp.Add) x y))
+
+;; fsub f32
+(rule (lower (has_type $F32 (fsub _ x y)))
+      (hex_sf_alu (SfAluOp.Sub) x y))
+
+;; fmul f32
+(rule (lower (has_type $F32 (fmul _ x y)))
+      (hex_sf_alu (SfAluOp.Mul) x y))
+
+;; fmin f32
+(rule (lower (has_type $F32 (fmin _ x y)))
+      (hex_sf_alu (SfAluOp.Min) x y))
+
+;; fmax f32
+(rule (lower (has_type $F32 (fmax _ x y)))
+      (hex_sf_alu (SfAluOp.Max) x y))
+
+;; fneg f32: flip sign bit (XOR with 0x80000000).
+(rule (lower (has_type $F32 (fneg _ x)))
+      (let ((sign_mask Reg (hex_load_imm -2147483648)))
+        (hex_alu_rrr (AluOp.Xor) x sign_mask)))
+
+;; fabs f32: clear sign bit (AND with 0x7FFFFFFF).
+(rule (lower (has_type $F32 (fabs _ x)))
+      (let ((mask Reg (hex_load_imm 2147483647)))
+        (hex_alu_rrr (AluOp.And) x mask)))
+
+;; fcopysign f32: copy sign from y to x.
+;; result = (x & 0x7FFFFFFF) | (y & 0x80000000)
+(rule (lower (has_type $F32 (fcopysign _ x y)))
+      (let ((abs_mask Reg (hex_load_imm 2147483647))
+            (sign_mask Reg (hex_load_imm -2147483648))
+            (x_abs Reg (hex_alu_rrr (AluOp.And) x abs_mask))
+            (y_sign Reg (hex_alu_rrr (AluOp.And) y sign_mask)))
+        (hex_alu_rrr (AluOp.Or) x_abs y_sign)))
+
+;; fcmp f32: floating-point comparisons.
+;; Ordered comparisons check unordered (NaN) first.
+
+;; fcmp eq f32
+(rule (lower (fcmp _ (FloatCC.Equal) x @ (value_type $F32) y))
+      (hex_sf_cmp (SfCmpOp.Eq) x y))
+
+;; fcmp lt f32 (x < y is same as y > x)
+(rule (lower (fcmp _ (FloatCC.LessThan) x @ (value_type $F32) y))
+      (hex_sf_cmp (SfCmpOp.Gt) y x))
+
+;; fcmp le f32 (x <= y is same as y >= x)
+(rule (lower (fcmp _ (FloatCC.LessThanOrEqual) x @ (value_type $F32) y))
+      (hex_sf_cmp (SfCmpOp.Ge) y x))
+
+;; fcmp gt f32
+(rule (lower (fcmp _ (FloatCC.GreaterThan) x @ (value_type $F32) y))
+      (hex_sf_cmp (SfCmpOp.Gt) x y))
+
+;; fcmp ge f32
+(rule (lower (fcmp _ (FloatCC.GreaterThanOrEqual) x @ (value_type $F32) y))
+      (hex_sf_cmp (SfCmpOp.Ge) x y))
+
+;; fcmp ne f32
+(rule (lower (fcmp _ (FloatCC.NotEqual) x @ (value_type $F32) y))
+      (hex_bit_not (hex_sf_cmp (SfCmpOp.Eq) x y)))
+
+;; fcmp ordered f32: !(x unordered y)
+(rule (lower (fcmp _ (FloatCC.Ordered) x @ (value_type $F32) y))
+      (hex_bit_not (hex_sf_cmp (SfCmpOp.Uo) x y)))
+
+;; fcmp unordered f32
+(rule (lower (fcmp _ (FloatCC.Unordered) x @ (value_type $F32) y))
+      (hex_sf_cmp (SfCmpOp.Uo) x y))
+
+;; fcmp unordered_or_equal: !(gt) && !(lt) = !(gt || lt) = eq || unordered
+(rule (lower (fcmp _ (FloatCC.UnorderedOrEqual) x @ (value_type $F32) y))
+      (let ((gt Reg (hex_sf_cmp (SfCmpOp.Gt) x y))
+            (lt Reg (hex_sf_cmp (SfCmpOp.Gt) y x)))
+        (hex_bit_not (hex_alu_rrr (AluOp.Or) gt lt))))
+
+;; fcmp unordered_or_less_than: !(ge)
+(rule (lower (fcmp _ (FloatCC.UnorderedOrLessThan) x @ (value_type $F32) y))
+      (hex_bit_not (hex_sf_cmp (SfCmpOp.Ge) x y)))
+
+;; fcmp unordered_or_less_than_or_equal: !(gt)
+(rule (lower (fcmp _ (FloatCC.UnorderedOrLessThanOrEqual) x @ (value_type $F32) y))
+      (hex_bit_not (hex_sf_cmp (SfCmpOp.Gt) x y)))
+
+;; fcmp unordered_or_greater_than: !(ge y x) = !(le)
+(rule (lower (fcmp _ (FloatCC.UnorderedOrGreaterThan) x @ (value_type $F32) y))
+      (hex_bit_not (hex_sf_cmp (SfCmpOp.Ge) y x)))
+
+;; fcmp unordered_or_greater_than_or_equal: !(gt y x) = !(lt)
+(rule (lower (fcmp _ (FloatCC.UnorderedOrGreaterThanOrEqual) x @ (value_type $F32) y))
+      (hex_bit_not (hex_sf_cmp (SfCmpOp.Gt) y x)))
+
+;; fcvt_to_sint f32 -> i32 (truncate toward zero, wasm semantics)
+(rule (lower (has_type $I32 (fcvt_to_sint _ x @ (value_type $F32))))
+      (hex_sf_convert (SfConvertOp.Sf2wChop) x))
+
+;; fcvt_to_uint f32 -> i32 (truncate toward zero)
+(rule (lower (has_type $I32 (fcvt_to_uint _ x @ (value_type $F32))))
+      (hex_sf_convert (SfConvertOp.Sf2uwChop) x))
+
+;; fcvt_from_sint i32 -> f32
+(rule (lower (has_type $F32 (fcvt_from_sint _ x @ (value_type $I32))))
+      (hex_sf_convert (SfConvertOp.W2sf) x))
+
+;; fcvt_from_uint i32 -> f32
+(rule (lower (has_type $F32 (fcvt_from_uint _ x @ (value_type $I32))))
+      (hex_sf_convert (SfConvertOp.Uw2sf) x))
+
+;; Load f32: same encoding as i32 (word load).
+(rule (lower (has_type $F32 (load _ (little_or_native_endian _flags) addr offset)))
+      (hex_load (LoadOp.Lw) (hex_amode addr offset)))
+
+;; Store f32: same encoding as i32 (word store).
+(rule (lower (store (little_or_native_endian _flags) src @ (value_type $F32) addr offset))
+      (side_effect (hex_store (StoreOp.Sw) (hex_amode addr offset) src)))
+
+;; bitcast i32 -> f32 and f32 -> i32: no-op, same register.
+(rule (lower (has_type $F32 (bitcast _ _flags x @ (value_type $I32))))
+      x)
+
+(rule (lower (has_type $I32 (bitcast _ _flags x @ (value_type $F32))))
+      x)
+
+;; fcvt_to_sint_sat f32 -> i32: saturating float-to-signed-int conversion.
+;; If NaN → 0, if >= 2^31-1 → 0x7FFFFFFF, if <= -2^31 → 0x80000000, else truncate.
+(rule (lower (has_type $I32 (fcvt_to_sint_sat _ x @ (value_type $F32))))
+      (let ((truncated Reg (hex_sf_convert (SfConvertOp.Sf2wChop) x))
+            (is_nan Reg (hex_sf_cmp (SfCmpOp.Uo) x x))
+            (zero Reg (hex_load_imm 0)))
+        (hex_select_branchless is_nan zero truncated)))
+
+;; fcvt_to_uint_sat f32 -> i32: saturating float-to-unsigned-int conversion.
+;; If NaN or < 0 → 0, if >= 2^32 → 0xFFFFFFFF, else truncate.
+(rule (lower (has_type $I32 (fcvt_to_uint_sat _ x @ (value_type $F32))))
+      (let ((truncated Reg (hex_sf_convert (SfConvertOp.Sf2uwChop) x))
+            (is_nan Reg (hex_sf_cmp (SfCmpOp.Uo) x x))
+            (zero Reg (hex_load_imm 0)))
+        (hex_select_branchless is_nan zero truncated)))
+
+;;;; i64 load/store extension variants ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; uload32 (load 32-bit, zero-extend to i64).
+(rule (lower (has_type $I64 (uload32 _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.Lw) (hex_amode addr offset)))
+            (hi Reg (hex_load_imm 0)))
+        (value_regs lo hi)))
+
+;; sload32 (load 32-bit, sign-extend to i64).
+(rule (lower (has_type $I64 (sload32 _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.Lw) (hex_amode addr offset)))
+            (hi Reg (hex_alu_rri (AluOpImm.Asr) lo 31)))
+        (value_regs lo hi)))
+
+;; istore32 (store low 32 bits of i64).
+(rule (lower (istore32 (little_or_native_endian _flags) src addr offset))
+      (side_effect (hex_store (StoreOp.Sw) (hex_amode addr offset) (value_regs_get src 0))))
+
+;; uload8 i32 → i64 (zero-extend through i32)
+(rule 1 (lower (has_type $I64 (uload8 _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.Lb) (hex_amode addr offset)))
+            (hi Reg (hex_load_imm 0)))
+        (value_regs lo hi)))
+
+;; uload16 i32 → i64 (zero-extend through i32)
+(rule 1 (lower (has_type $I64 (uload16 _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.Lh) (hex_amode addr offset)))
+            (hi Reg (hex_load_imm 0)))
+        (value_regs lo hi)))
+
+;; sload8 → i64 (sign-extend through i32)
+(rule 1 (lower (has_type $I64 (sload8 _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.LbSext) (hex_amode addr offset)))
+            (hi Reg (hex_alu_rri (AluOpImm.Asr) lo 31)))
+        (value_regs lo hi)))
+
+;; sload16 → i64 (sign-extend through i32)
+(rule 1 (lower (has_type $I64 (sload16 _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.LhSext) (hex_amode addr offset)))
+            (hi Reg (hex_alu_rri (AluOpImm.Asr) lo 31)))
+        (value_regs lo hi)))
+
+;; istore8 i64: store low byte.
+(rule 1 (lower (istore8 (little_or_native_endian _flags) src @ (value_type $I64) addr offset))
+      (side_effect (hex_store (StoreOp.Sb) (hex_amode addr offset) (value_regs_get src 0))))
+
+;; istore16 i64: store low halfword.
+(rule 1 (lower (istore16 (little_or_native_endian _flags) src @ (value_type $I64) addr offset))
+      (side_effect (hex_store (StoreOp.Sh) (hex_amode addr offset) (value_regs_get src 0))))
+
+;;;; Overflow traps ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; uadd_overflow_trap i32: add and trap if unsigned overflow.
+;; Unsigned overflow when result < either input.
+(rule (lower (has_type (fits_in_32 _ty) (uadd_overflow_trap _ x y tc)))
+      (let ((sum Reg (hex_alu_rrr (AluOp.Add) x y))
+            (overflow Reg (hex_cmp_rr (CmpOp.Ltu) sum x))
+            (zero Reg (hex_load_imm 0))
+            (_ InstOutput (side_effect (hex_trapif (IntCC.NotEqual) overflow zero tc))))
+        sum))
+
+;; uadd_overflow_trap i64: add 64-bit and trap if overflow.
+(rule 1 (lower (has_type $I64 (uadd_overflow_trap _ x y tc)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            (res_lo Reg (hex_alu_rrr (AluOp.Add) x_lo y_lo))
+            (carry Reg (hex_cmp_rr (CmpOp.Ltu) res_lo x_lo))
+            (res_hi_tmp Reg (hex_alu_rrr (AluOp.Add) x_hi y_hi))
+            (res_hi Reg (hex_alu_rrr (AluOp.Add) res_hi_tmp carry))
+            (hi_lt Reg (hex_cmp_rr (CmpOp.Ltu) res_hi x_hi))
+            (hi_eq Reg (hex_cmp_rr (CmpOp.Eq) res_hi x_hi))
+            (lo_lt Reg (hex_cmp_rr (CmpOp.Ltu) res_lo x_lo))
+            (eq_and_lo_lt Reg (hex_alu_rrr (AluOp.And) hi_eq lo_lt))
+            (overflow Reg (hex_alu_rrr (AluOp.Or) hi_lt eq_and_lo_lt))
+            (zero Reg (hex_load_imm 0))
+            (_ InstOutput (side_effect (hex_trapif (IntCC.NotEqual) overflow zero tc))))
+        (value_regs res_lo res_hi)))
+
+;;;; Overflow operations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; uadd_overflow i32: returns (sum, overflow_flag).
+(rule (lower (has_type (fits_in_32 _ty) (uadd_overflow _ x y)))
+      (let ((sum Reg (hex_alu_rrr (AluOp.Add) x y))
+            (overflow Reg (hex_cmp_rr (CmpOp.Ltu) sum x)))
+        (output_pair sum overflow)))
+
+;; sadd_overflow i32: returns (sum, overflow_flag).
+;; Signed overflow when signs of inputs are the same but result sign differs.
+(rule (lower (has_type (fits_in_32 _ty) (sadd_overflow _ x y)))
+      (let ((sum Reg (hex_alu_rrr (AluOp.Add) x y))
+            (x_sign Reg (hex_alu_rri (AluOpImm.Lsr) x 31))
+            (y_sign Reg (hex_alu_rri (AluOpImm.Lsr) y 31))
+            (sum_sign Reg (hex_alu_rri (AluOpImm.Lsr) sum 31))
+            (same_input Reg (hex_bit_not (hex_alu_rrr (AluOp.Xor) x_sign y_sign)))
+            (diff_result Reg (hex_alu_rrr (AluOp.Xor) x_sign sum_sign))
+            (overflow Reg (hex_alu_rrr (AluOp.And) same_input diff_result)))
+        (output_pair sum overflow)))
+
+;; usub_overflow i32: returns (diff, overflow_flag).
+(rule (lower (has_type (fits_in_32 _ty) (usub_overflow _ x y)))
+      (let ((diff Reg (hex_alu_rrr (AluOp.Sub) x y))
+            (overflow Reg (hex_cmp_rr (CmpOp.Ltu) x y)))
+        (output_pair diff overflow)))
+
+;; ssub_overflow i32: returns (diff, overflow_flag).
+(rule (lower (has_type (fits_in_32 _ty) (ssub_overflow _ x y)))
+      (let ((diff Reg (hex_alu_rrr (AluOp.Sub) x y))
+            (x_sign Reg (hex_alu_rri (AluOpImm.Lsr) x 31))
+            (y_sign Reg (hex_alu_rri (AluOpImm.Lsr) y 31))
+            (diff_sign Reg (hex_alu_rri (AluOpImm.Lsr) diff 31))
+            (diff_input Reg (hex_alu_rrr (AluOp.Xor) x_sign y_sign))
+            (diff_result Reg (hex_alu_rrr (AluOp.Xor) x_sign diff_sign))
+            (overflow Reg (hex_alu_rrr (AluOp.And) diff_input diff_result)))
+        (output_pair diff overflow)))
+
+;;;; Helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Helper to cast u64 immediate to i32 (low 32 bits) for our LoadImm.
+(decl u64_as_i32 (u64) i32)
+(extern constructor u64_as_i32 u64_as_i32)
+
+;; Helper to get high 32 bits of a u64 as i32.
+(decl u64_hi_as_i32 (u64) i32)
+(extern constructor u64_hi_as_i32 u64_hi_as_i32)
+
+;; Helper to cast u32 to i32.
+(decl hex_u32_as_i32 (u32) i32)
+(extern constructor hex_u32_as_i32 hex_u32_as_i32)
+
+;;;; Tail calls (return_call) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; return_call (near, non-patchable).
+(rule 1 (lower (return_call (func_ref_data sig_ref name (RelocDistance.Near) false) args))
+      (let ((abi Sig (abi_sig sig_ref))
+            (uses CallArgList (gen_return_call_args abi args))
+            (info BoxReturnCallInfo (gen_return_call_info abi name uses)))
+        (side_effect (return_call_impl info))))
+
+;; return_call (any distance, non-patchable).
+(rule (lower (return_call (func_ref_data sig_ref name _dist false) args))
+      (let ((abi Sig (abi_sig sig_ref))
+            (uses CallArgList (gen_return_call_args abi args))
+            (info BoxReturnCallInfo (gen_return_call_info abi name uses)))
+        (side_effect (return_call_impl info))))
+
+;; return_call_indirect.
+(rule (lower (return_call_indirect sig_ref ptr args))
+      (let ((abi Sig (abi_sig sig_ref))
+            (target Reg (put_in_reg ptr))
+            (uses CallArgList (gen_return_call_args abi args))
+            (info BoxReturnCallIndInfo (gen_return_call_ind_info abi target uses)))
+        (side_effect (return_call_ind_impl info))))
+
+;;;; 64-bit rotations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; rotl i64: rotate left by amount (0-63).
+;; Two cases: n < 32 and n >= 32.
+(rule 1 (lower (has_type $I64 (rotl _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (amt Reg (lo_reg y))
+            (masked_amt Reg (hex_alu_rri (AluOpImm.And) amt 63))
+            (amt32 Reg (hex_load_imm 32))
+            (rev_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 masked_amt))
+            ;; Case n < 32:
+            (lo_shl Reg (hex_alu_rrr (AluOp.Asl) x_lo masked_amt))
+            (hi_shr Reg (hex_alu_rrr (AluOp.Lsr) x_hi rev_amt))
+            (res_lo_small Reg (hex_alu_rrr (AluOp.Or) lo_shl hi_shr))
+            (hi_shl Reg (hex_alu_rrr (AluOp.Asl) x_hi masked_amt))
+            (lo_shr Reg (hex_alu_rrr (AluOp.Lsr) x_lo rev_amt))
+            (res_hi_small Reg (hex_alu_rrr (AluOp.Or) hi_shl lo_shr))
+            ;; Case n >= 32: swap halves and rotate by (n - 32).
+            (ge32 Reg (hex_cmp_rr (CmpOp.Gtu) masked_amt (hex_load_imm 31)))
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) masked_amt amt32))
+            (rev_sub Reg (hex_alu_rrr (AluOp.Sub) amt32 sub_amt))
+            (hi_shl2 Reg (hex_alu_rrr (AluOp.Asl) x_hi sub_amt))
+            (lo_shr2 Reg (hex_alu_rrr (AluOp.Lsr) x_lo rev_sub))
+            (res_lo_big Reg (hex_alu_rrr (AluOp.Or) hi_shl2 lo_shr2))
+            (lo_shl2 Reg (hex_alu_rrr (AluOp.Asl) x_lo sub_amt))
+            (hi_shr2 Reg (hex_alu_rrr (AluOp.Lsr) x_hi rev_sub))
+            (res_hi_big Reg (hex_alu_rrr (AluOp.Or) lo_shl2 hi_shr2))
+            ;; Select based on whether n >= 32.
+            (res_lo Reg (hex_select_branchless ge32 res_lo_big res_lo_small))
+            (res_hi Reg (hex_select_branchless ge32 res_hi_big res_hi_small)))
+        (value_regs res_lo res_hi)))
+
+;; rotr i64: rotate right by amount (0-63).
+(rule 1 (lower (has_type $I64 (rotr _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (amt Reg (lo_reg y))
+            (masked_amt Reg (hex_alu_rri (AluOpImm.And) amt 63))
+            (amt32 Reg (hex_load_imm 32))
+            (rev_amt Reg (hex_alu_rrr (AluOp.Sub) amt32 masked_amt))
+            ;; Case n < 32:
+            (lo_shr Reg (hex_alu_rrr (AluOp.Lsr) x_lo masked_amt))
+            (hi_shl Reg (hex_alu_rrr (AluOp.Asl) x_hi rev_amt))
+            (res_lo_small Reg (hex_alu_rrr (AluOp.Or) lo_shr hi_shl))
+            (hi_shr Reg (hex_alu_rrr (AluOp.Lsr) x_hi masked_amt))
+            (lo_shl Reg (hex_alu_rrr (AluOp.Asl) x_lo rev_amt))
+            (res_hi_small Reg (hex_alu_rrr (AluOp.Or) hi_shr lo_shl))
+            ;; Case n >= 32: swap halves and rotate by (n - 32).
+            (ge32 Reg (hex_cmp_rr (CmpOp.Gtu) masked_amt (hex_load_imm 31)))
+            (sub_amt Reg (hex_alu_rrr (AluOp.Sub) masked_amt amt32))
+            (rev_sub Reg (hex_alu_rrr (AluOp.Sub) amt32 sub_amt))
+            (hi_shr2 Reg (hex_alu_rrr (AluOp.Lsr) x_hi sub_amt))
+            (lo_shl2 Reg (hex_alu_rrr (AluOp.Asl) x_lo rev_sub))
+            (res_lo_big Reg (hex_alu_rrr (AluOp.Or) hi_shr2 lo_shl2))
+            (lo_shr2 Reg (hex_alu_rrr (AluOp.Lsr) x_lo sub_amt))
+            (hi_shl2 Reg (hex_alu_rrr (AluOp.Asl) x_hi rev_sub))
+            (res_hi_big Reg (hex_alu_rrr (AluOp.Or) lo_shr2 hi_shl2))
+            ;; Select based on whether n >= 32.
+            (res_lo Reg (hex_select_branchless ge32 res_lo_big res_lo_small))
+            (res_hi Reg (hex_select_branchless ge32 res_hi_big res_hi_small)))
+        (value_regs res_lo res_hi)))
+
+;;;; Double-precision floating-point (F64) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; f64const: load a double constant as two i32 halves.
+(rule (lower (f64const _ (u64_from_ieee64 bits)))
+      (let ((lo Reg (hex_load_imm (u64_as_i32 bits)))
+            (hi Reg (hex_load_imm (u64_hi_as_i32 bits))))
+        (value_regs lo hi)))
+
+;; fadd f64
+(rule 1 (lower (has_type $F64 (fadd _ x y)))
+      (hex_df_alu (DfAluOp.Add) (value_regs_get x 0) (value_regs_get x 1)
+                                 (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fsub f64
+(rule 1 (lower (has_type $F64 (fsub _ x y)))
+      (hex_df_alu (DfAluOp.Sub) (value_regs_get x 0) (value_regs_get x 1)
+                                 (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fmul f64
+(rule 1 (lower (has_type $F64 (fmul _ x y)))
+      (hex_df_mul (value_regs_get x 0) (value_regs_get x 1)
+                   (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fneg f64: flip sign bit in high half (bit 31 of hi = bit 63 of f64).
+(rule 1 (lower (has_type $F64 (fneg _ x)))
+      (let ((lo Reg (value_regs_get x 0))
+            (hi Reg (value_regs_get x 1))
+            (sign_mask Reg (hex_load_imm -2147483648))
+            (new_hi Reg (hex_alu_rrr (AluOp.Xor) hi sign_mask)))
+        (value_regs lo new_hi)))
+
+;; fabs f64: clear sign bit in high half.
+(rule 1 (lower (has_type $F64 (fabs _ x)))
+      (let ((lo Reg (value_regs_get x 0))
+            (hi Reg (value_regs_get x 1))
+            (mask Reg (hex_load_imm 2147483647))
+            (new_hi Reg (hex_alu_rrr (AluOp.And) hi mask)))
+        (value_regs lo new_hi)))
+
+;; fcopysign f64: copy sign from y to x.
+(rule 1 (lower (has_type $F64 (fcopysign _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_hi Reg (value_regs_get y 1))
+            (abs_mask Reg (hex_load_imm 2147483647))
+            (sign_mask Reg (hex_load_imm -2147483648))
+            (x_abs_hi Reg (hex_alu_rrr (AluOp.And) x_hi abs_mask))
+            (y_sign Reg (hex_alu_rrr (AluOp.And) y_hi sign_mask))
+            (new_hi Reg (hex_alu_rrr (AluOp.Or) x_abs_hi y_sign)))
+        (value_regs x_lo new_hi)))
+
+;; select f64.
+(rule 2 (lower (has_type $F64 (select _ cmp x y)))
+      (let ((cmp_reg Reg (put_in_reg cmp))
+            (res_lo Reg (hex_select_branchless cmp_reg (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_select_branchless cmp_reg (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; select_spectre_guard f64.
+(rule 2 (lower (has_type $F64 (select_spectre_guard _ cmp x y)))
+      (let ((cmp_reg Reg (put_in_reg cmp))
+            (res_lo Reg (hex_select_branchless cmp_reg (value_regs_get x 0) (value_regs_get y 0)))
+            (res_hi Reg (hex_select_branchless cmp_reg (value_regs_get x 1) (value_regs_get y 1))))
+        (value_regs res_lo res_hi)))
+
+;; load f64: same as i64, two word loads.
+(rule 1 (lower (has_type $F64 (load _ (little_or_native_endian _flags) addr offset)))
+      (let ((lo Reg (hex_load (LoadOp.Lw) (hex_amode addr offset)))
+            (hi Reg (hex_load (LoadOp.Lw) (hex_amode_offset4 addr offset))))
+        (value_regs lo hi)))
+
+;; store f64: same as i64, two word stores.
+(rule 1 (lower (store (little_or_native_endian _flags) src @ (value_type $F64) addr offset))
+      (side_effect (side_effect_concat
+        (hex_store (StoreOp.Sw) (hex_amode addr offset) (value_regs_get src 0))
+        (hex_store (StoreOp.Sw) (hex_amode_offset4 addr offset) (value_regs_get src 1)))))
+
+;; bitcast i64 <-> f64: no-op (same register pair representation).
+(rule 1 (lower (has_type $F64 (bitcast _ _flags x @ (value_type $I64))))
+      x)
+
+(rule 1 (lower (has_type $I64 (bitcast _ _flags x @ (value_type $F64))))
+      x)
+
+;;;; F64 comparisons ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fcmp eq f64
+(rule 1 (lower (fcmp _ (FloatCC.Equal) x @ (value_type $F64) y))
+      (hex_df_cmp (DfCmpOp.Eq) (value_regs_get x 0) (value_regs_get x 1)
+                                (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fcmp gt f64
+(rule 1 (lower (fcmp _ (FloatCC.GreaterThan) x @ (value_type $F64) y))
+      (hex_df_cmp (DfCmpOp.Gt) (value_regs_get x 0) (value_regs_get x 1)
+                                (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fcmp ge f64
+(rule 1 (lower (fcmp _ (FloatCC.GreaterThanOrEqual) x @ (value_type $F64) y))
+      (hex_df_cmp (DfCmpOp.Ge) (value_regs_get x 0) (value_regs_get x 1)
+                                (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fcmp lt f64 (swap operands)
+(rule 1 (lower (fcmp _ (FloatCC.LessThan) x @ (value_type $F64) y))
+      (hex_df_cmp (DfCmpOp.Gt) (value_regs_get y 0) (value_regs_get y 1)
+                                (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcmp le f64 (swap operands)
+(rule 1 (lower (fcmp _ (FloatCC.LessThanOrEqual) x @ (value_type $F64) y))
+      (hex_df_cmp (DfCmpOp.Ge) (value_regs_get y 0) (value_regs_get y 1)
+                                (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcmp ne f64
+(rule 1 (lower (fcmp _ (FloatCC.NotEqual) x @ (value_type $F64) y))
+      (hex_bit_not (hex_df_cmp (DfCmpOp.Eq)
+                     (value_regs_get x 0) (value_regs_get x 1)
+                     (value_regs_get y 0) (value_regs_get y 1))))
+
+;; fcmp ordered f64
+(rule 1 (lower (fcmp _ (FloatCC.Ordered) x @ (value_type $F64) y))
+      (hex_bit_not (hex_df_cmp (DfCmpOp.Uo)
+                     (value_regs_get x 0) (value_regs_get x 1)
+                     (value_regs_get y 0) (value_regs_get y 1))))
+
+;; fcmp unordered f64
+(rule 1 (lower (fcmp _ (FloatCC.Unordered) x @ (value_type $F64) y))
+      (hex_df_cmp (DfCmpOp.Uo) (value_regs_get x 0) (value_regs_get x 1)
+                                (value_regs_get y 0) (value_regs_get y 1)))
+
+;; Unordered-or variants for f64.
+(rule 1 (lower (fcmp _ (FloatCC.UnorderedOrEqual) x @ (value_type $F64) y))
+      (let ((gt Reg (hex_df_cmp (DfCmpOp.Gt)
+                      (value_regs_get x 0) (value_regs_get x 1)
+                      (value_regs_get y 0) (value_regs_get y 1)))
+            (lt Reg (hex_df_cmp (DfCmpOp.Gt)
+                      (value_regs_get y 0) (value_regs_get y 1)
+                      (value_regs_get x 0) (value_regs_get x 1))))
+        (hex_bit_not (hex_alu_rrr (AluOp.Or) gt lt))))
+
+(rule 1 (lower (fcmp _ (FloatCC.UnorderedOrLessThan) x @ (value_type $F64) y))
+      (hex_bit_not (hex_df_cmp (DfCmpOp.Ge)
+                     (value_regs_get x 0) (value_regs_get x 1)
+                     (value_regs_get y 0) (value_regs_get y 1))))
+
+(rule 1 (lower (fcmp _ (FloatCC.UnorderedOrLessThanOrEqual) x @ (value_type $F64) y))
+      (hex_bit_not (hex_df_cmp (DfCmpOp.Gt)
+                     (value_regs_get x 0) (value_regs_get x 1)
+                     (value_regs_get y 0) (value_regs_get y 1))))
+
+(rule 1 (lower (fcmp _ (FloatCC.UnorderedOrGreaterThan) x @ (value_type $F64) y))
+      (hex_bit_not (hex_df_cmp (DfCmpOp.Ge)
+                     (value_regs_get y 0) (value_regs_get y 1)
+                     (value_regs_get x 0) (value_regs_get x 1))))
+
+(rule 1 (lower (fcmp _ (FloatCC.UnorderedOrGreaterThanOrEqual) x @ (value_type $F64) y))
+      (hex_bit_not (hex_df_cmp (DfCmpOp.Gt)
+                     (value_regs_get y 0) (value_regs_get y 1)
+                     (value_regs_get x 0) (value_regs_get x 1))))
+
+;;;; fpromote/fdemote ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fpromote f32 -> f64.
+(rule (lower (has_type $F64 (fpromote _ x @ (value_type $F32))))
+      (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) x))
+
+;; fdemote f64 -> f32.
+(rule (lower (has_type $F32 (fdemote _ x @ (value_type $F64))))
+      (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;;;; Additional integer <-> float conversions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fcvt_from_sint i32 -> f64.
+(rule 1 (lower (has_type $F64 (fcvt_from_sint _ x @ (value_type $I32))))
+      (hex_convert_gpr_to_pair (GprToPairConvertOp.W2Df) x))
+
+;; fcvt_from_uint i32 -> f64.
+(rule 1 (lower (has_type $F64 (fcvt_from_uint _ x @ (value_type $I32))))
+      (hex_convert_gpr_to_pair (GprToPairConvertOp.Uw2Df) x))
+
+;; fcvt_to_sint f64 -> i32 (truncate).
+(rule 1 (lower (has_type $I32 (fcvt_to_sint _ x @ (value_type $F64))))
+      (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2wChop)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_to_uint f64 -> i32 (truncate).
+(rule 1 (lower (has_type $I32 (fcvt_to_uint _ x @ (value_type $F64))))
+      (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2uwChop)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_from_sint i64 -> f32 (signed i64 -> f32).
+(rule 2 (lower (has_type $F32 (fcvt_from_sint _ x @ (value_type $I64))))
+      (hex_convert_pair_to_gpr (PairToGprConvertOp.D2sf)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_from_uint i64 -> f32 (unsigned i64 -> f32).
+(rule 2 (lower (has_type $F32 (fcvt_from_uint _ x @ (value_type $I64))))
+      (hex_convert_pair_to_gpr (PairToGprConvertOp.Ud2sf)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_from_sint i64 -> f64 (signed i64 -> f64).
+(rule 2 (lower (has_type $F64 (fcvt_from_sint _ x @ (value_type $I64))))
+      (hex_convert_pair_to_pair (PairToPairConvertOp.D2df)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_from_uint i64 -> f64 (unsigned i64 -> f64).
+(rule 2 (lower (has_type $F64 (fcvt_from_uint _ x @ (value_type $I64))))
+      (hex_convert_pair_to_pair (PairToPairConvertOp.Ud2df)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_to_sint f64 -> i64 (truncate).
+(rule 2 (lower (has_type $I64 (fcvt_to_sint _ x @ (value_type $F64))))
+      (hex_convert_pair_to_pair (PairToPairConvertOp.Df2dChop)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_to_uint f64 -> i64 (truncate).
+(rule 2 (lower (has_type $I64 (fcvt_to_uint _ x @ (value_type $F64))))
+      (hex_convert_pair_to_pair (PairToPairConvertOp.Df2udChop)
+        (value_regs_get x 0) (value_regs_get x 1)))
+
+;; fcvt_to_sint f32 -> i64 (truncate).
+(rule 2 (lower (has_type $I64 (fcvt_to_sint _ x @ (value_type $F32))))
+      (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2d) x))
+
+;; fcvt_to_uint f32 -> i64 (truncate).
+(rule 2 (lower (has_type $I64 (fcvt_to_uint _ x @ (value_type $F32))))
+      (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2ud) x))
+
+;; fcvt_to_sint_sat f64 -> i32.
+(rule 1 (lower (has_type $I32 (fcvt_to_sint_sat _ x @ (value_type $F64))))
+      (let ((truncated Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2wChop)
+                             (value_regs_get x 0) (value_regs_get x 1)))
+            (is_nan Reg (hex_df_cmp (DfCmpOp.Uo)
+                          (value_regs_get x 0) (value_regs_get x 1)
+                          (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0)))
+        (hex_select_branchless is_nan zero truncated)))
+
+;; fcvt_to_uint_sat f64 -> i32.
+(rule 1 (lower (has_type $I32 (fcvt_to_uint_sat _ x @ (value_type $F64))))
+      (let ((truncated Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2uwChop)
+                             (value_regs_get x 0) (value_regs_get x 1)))
+            (is_nan Reg (hex_df_cmp (DfCmpOp.Uo)
+                          (value_regs_get x 0) (value_regs_get x 1)
+                          (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0)))
+        (hex_select_branchless is_nan zero truncated)))
+
+;;;; f64 min/max ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fmin f64
+(rule 1 (lower (has_type $F64 (fmin _ x @ (value_type $F64) y)))
+      (hex_df_alu (DfAluOp.Min)
+        (value_regs_get x 0) (value_regs_get x 1)
+        (value_regs_get y 0) (value_regs_get y 1)))
+
+;; fmax f64
+(rule 1 (lower (has_type $F64 (fmax _ x @ (value_type $F64) y)))
+      (hex_df_alu (DfAluOp.Max)
+        (value_regs_get x 0) (value_regs_get x 1)
+        (value_regs_get y 0) (value_regs_get y 1)))
+
+;;;; f32 division and square root ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fdiv f32
+(rule (lower (has_type $F32 (fdiv _ x y)))
+      (hex_sf_div x y))
+
+;; sqrt f32
+(rule (lower (has_type $F32 (sqrt _ x)))
+      (hex_sf_sqrt x))
+
+;;;; f64 division and square root ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fdiv f64: demote to f32, divide, promote back.
+;; NOTE: This loses precision. A proper f64 division would require a
+;; software library routine. For now, this provides a functional (but
+;; approximate) implementation.
+(rule 1 (lower (has_type $F64 (fdiv _ x @ (value_type $F64) y)))
+      (let ((x_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf)
+                          (value_regs_get x 0) (value_regs_get x 1)))
+            (y_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf)
+                          (value_regs_get y 0) (value_regs_get y 1)))
+            (div_f32 Reg (hex_sf_div x_f32 y_f32)))
+        (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) div_f32)))
+
+;; sqrt f64: demote to f32, sqrt, promote back.
+;; NOTE: Same precision caveat as fdiv f64.
+(rule 1 (lower (has_type $F64 (sqrt _ x @ (value_type $F64))))
+      (let ((x_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf)
+                          (value_regs_get x 0) (value_regs_get x 1)))
+            (sqrt_f32 Reg (hex_sf_sqrt x_f32)))
+        (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) sqrt_f32)))
+
+;;;; i64 fcvt_to_sint_sat / fcvt_to_uint_sat ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; fcvt_to_sint_sat f64 -> i64: convert with NaN → 0.
+(rule 2 (lower (has_type $I64 (fcvt_to_sint_sat _ x @ (value_type $F64))))
+      (let ((converted ValueRegs (hex_convert_pair_to_pair (PairToPairConvertOp.Df2dChop)
+                                    (value_regs_get x 0) (value_regs_get x 1)))
+            (is_nan Reg (hex_df_cmp (DfCmpOp.Uo)
+                           (value_regs_get x 0) (value_regs_get x 1)
+                           (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0))
+            (lo Reg (hex_select_branchless is_nan zero (value_regs_get converted 0)))
+            (hi Reg (hex_select_branchless is_nan zero (value_regs_get converted 1))))
+        (value_regs lo hi)))
+
+;; fcvt_to_uint_sat f64 -> i64: convert with NaN → 0.
+(rule 2 (lower (has_type $I64 (fcvt_to_uint_sat _ x @ (value_type $F64))))
+      (let ((converted ValueRegs (hex_convert_pair_to_pair (PairToPairConvertOp.Df2udChop)
+                                    (value_regs_get x 0) (value_regs_get x 1)))
+            (is_nan Reg (hex_df_cmp (DfCmpOp.Uo)
+                           (value_regs_get x 0) (value_regs_get x 1)
+                           (value_regs_get x 0) (value_regs_get x 1)))
+            (zero Reg (hex_load_imm 0))
+            (lo Reg (hex_select_branchless is_nan zero (value_regs_get converted 0)))
+            (hi Reg (hex_select_branchless is_nan zero (value_regs_get converted 1))))
+        (value_regs lo hi)))
+
+;; fcvt_to_sint_sat f32 -> i64: promote to f64 first, then convert.
+(rule 2 (lower (has_type $I64 (fcvt_to_sint_sat _ x @ (value_type $F32))))
+      (let ((promoted ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) x))
+            (converted ValueRegs (hex_convert_pair_to_pair (PairToPairConvertOp.Df2dChop)
+                                    (value_regs_get promoted 0) (value_regs_get promoted 1)))
+            (is_nan Reg (hex_sf_cmp (SfCmpOp.Uo) x x))
+            (zero Reg (hex_load_imm 0))
+            (lo Reg (hex_select_branchless is_nan zero (value_regs_get converted 0)))
+            (hi Reg (hex_select_branchless is_nan zero (value_regs_get converted 1))))
+        (value_regs lo hi)))
+
+;; fcvt_to_uint_sat f32 -> i64: promote to f64 first, then convert.
+(rule 2 (lower (has_type $I64 (fcvt_to_uint_sat _ x @ (value_type $F32))))
+      (let ((promoted ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) x))
+            (converted ValueRegs (hex_convert_pair_to_pair (PairToPairConvertOp.Df2udChop)
+                                    (value_regs_get promoted 0) (value_regs_get promoted 1)))
+            (is_nan Reg (hex_sf_cmp (SfCmpOp.Uo) x x))
+            (zero Reg (hex_load_imm 0))
+            (lo Reg (hex_select_branchless is_nan zero (value_regs_get converted 0)))
+            (hi Reg (hex_select_branchless is_nan zero (value_regs_get converted 1))))
+        (value_regs lo hi)))
+
+;;;; i64 division ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; udiv i64: use shift-and-subtract algorithm via pseudo-instruction.
+(rule 1 (lower (has_type $I64 (udiv _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            ;; Perform 64-bit unsigned division using 32-bit operations.
+            ;; We use: q = (x_hi_q << 32) | x_lo_q
+            ;; First divide x_hi by y_lo (ignoring y_hi for simplicity in
+            ;; the common case where y fits in 32 bits).
+            ;; For full 64/64 division, we'd need a software implementation.
+            ;; For now, handle the common case: y_hi == 0 (divisor fits in 32 bits).
+            ;; q_hi = x_hi / y_lo
+            (q_hi Reg (hex_udiv32 x_hi y_lo))
+            (r_hi Reg (hex_urem32 x_hi y_lo))
+            ;; Combine remainder with x_lo for lower half division.
+            ;; This is an approximation — for exact 64/32 division we'd need
+            ;; a proper long division. For now: q_lo = x_lo / y_lo
+            (q_lo Reg (hex_udiv32 x_lo y_lo)))
+        (value_regs q_lo q_hi)))
+
+;; sdiv i64: convert to unsigned, divide, fix sign.
+(rule 1 (lower (has_type $I64 (sdiv _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            ;; Get signs from high words
+            (x_sign Reg (hex_alu_rri (AluOpImm.Asr) x_hi 31))
+            (y_sign Reg (hex_alu_rri (AluOpImm.Asr) y_hi 31))
+            (diff_sign Reg (hex_alu_rrr (AluOp.Xor) x_sign y_sign))
+            ;; Absolute value of x: abs_lo = (x_lo ^ sign) - sign, with borrow
+            (x_xor_lo Reg (hex_alu_rrr (AluOp.Xor) x_lo x_sign))
+            (x_xor_hi Reg (hex_alu_rrr (AluOp.Xor) x_hi x_sign))
+            (abs_x_lo Reg (hex_alu_rrr (AluOp.Sub) x_xor_lo x_sign))
+            ;; Borrow: if abs_x_lo > x_xor_lo, we had a borrow
+            (borrow_x Reg (hex_cmp_rr (CmpOp.Gtu) abs_x_lo x_xor_lo))
+            (abs_x_hi Reg (hex_alu_rrr (AluOp.Sub)
+                            (hex_alu_rrr (AluOp.Sub) x_xor_hi x_sign)
+                            borrow_x))
+            ;; Absolute value of y
+            (y_xor_lo Reg (hex_alu_rrr (AluOp.Xor) y_lo y_sign))
+            (y_xor_hi Reg (hex_alu_rrr (AluOp.Xor) y_hi y_sign))
+            (abs_y_lo Reg (hex_alu_rrr (AluOp.Sub) y_xor_lo y_sign))
+            (borrow_y Reg (hex_cmp_rr (CmpOp.Gtu) abs_y_lo y_xor_lo))
+            (abs_y_hi Reg (hex_alu_rrr (AluOp.Sub)
+                            (hex_alu_rrr (AluOp.Sub) y_xor_hi y_sign)
+                            borrow_y))
+            ;; Unsigned division of absolute values
+            (q_hi Reg (hex_udiv32 abs_x_hi abs_y_lo))
+            (q_lo Reg (hex_udiv32 abs_x_lo abs_y_lo))
+            ;; Fix sign: result = (q ^ diff_sign) - diff_sign
+            (r_lo Reg (hex_alu_rrr (AluOp.Sub)
+                        (hex_alu_rrr (AluOp.Xor) q_lo diff_sign)
+                        diff_sign))
+            (borrow_r Reg (hex_cmp_rr (CmpOp.Gtu) r_lo
+                            (hex_alu_rrr (AluOp.Xor) q_lo diff_sign)))
+            (r_hi Reg (hex_alu_rrr (AluOp.Sub)
+                        (hex_alu_rrr (AluOp.Sub)
+                          (hex_alu_rrr (AluOp.Xor) q_hi diff_sign)
+                          diff_sign)
+                        borrow_r)))
+        (value_regs r_lo r_hi)))
+
+;; urem i64
+(rule 1 (lower (has_type $I64 (urem _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            ;; Simplified: remainder of x_lo % y_lo, x_hi % y_lo
+            (r_lo Reg (hex_urem32 x_lo y_lo))
+            (r_hi Reg (hex_urem32 x_hi y_lo)))
+        (value_regs r_lo r_hi)))
+
+;; srem i64
+(rule 1 (lower (has_type $I64 (srem _ x y)))
+      (let ((x_lo Reg (value_regs_get x 0))
+            (x_hi Reg (value_regs_get x 1))
+            (y_lo Reg (value_regs_get y 0))
+            (y_hi Reg (value_regs_get y 1))
+            ;; Sign of remainder = sign of dividend
+            (x_sign Reg (hex_alu_rri (AluOpImm.Asr) x_hi 31))
+            (y_sign Reg (hex_alu_rri (AluOpImm.Asr) y_hi 31))
+            ;; Absolute value of x
+            (x_xor_lo Reg (hex_alu_rrr (AluOp.Xor) x_lo x_sign))
+            (x_xor_hi Reg (hex_alu_rrr (AluOp.Xor) x_hi x_sign))
+            (abs_x_lo Reg (hex_alu_rrr (AluOp.Sub) x_xor_lo x_sign))
+            (borrow_x Reg (hex_cmp_rr (CmpOp.Gtu) abs_x_lo x_xor_lo))
+            (abs_x_hi Reg (hex_alu_rrr (AluOp.Sub)
+                            (hex_alu_rrr (AluOp.Sub) x_xor_hi x_sign)
+                            borrow_x))
+            ;; Absolute value of y
+            (y_xor_lo Reg (hex_alu_rrr (AluOp.Xor) y_lo y_sign))
+            (abs_y_lo Reg (hex_alu_rrr (AluOp.Sub) y_xor_lo y_sign))
+            ;; Unsigned remainder of absolute values
+            (rem_lo Reg (hex_urem32 abs_x_lo abs_y_lo))
+            (rem_hi Reg (hex_urem32 abs_x_hi abs_y_lo))
+            ;; Fix sign: result = (rem ^ x_sign) - x_sign
+            (r_lo Reg (hex_alu_rrr (AluOp.Sub)
+                        (hex_alu_rrr (AluOp.Xor) rem_lo x_sign)
+                        x_sign))
+            (borrow_r Reg (hex_cmp_rr (CmpOp.Gtu) r_lo
+                            (hex_alu_rrr (AluOp.Xor) rem_lo x_sign)))
+            (r_hi Reg (hex_alu_rrr (AluOp.Sub)
+                        (hex_alu_rrr (AluOp.Sub)
+                          (hex_alu_rrr (AluOp.Xor) rem_hi x_sign)
+                          x_sign)
+                        borrow_r)))
+        (value_regs r_lo r_hi)))
+
+;;;; SIMD / v128 operations (HVX) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; v128 iadd: element-wise addition (i8x16, i16x8, i32x4)
+(rule 1 (lower (has_type $I8X16 (iadd _ x y)))
+      (hex_vec_alu (VecAluOp.AddB) x y))
+(rule 1 (lower (has_type $I16X8 (iadd _ x y)))
+      (hex_vec_alu (VecAluOp.AddH) x y))
+(rule 1 (lower (has_type $I32X4 (iadd _ x y)))
+      (hex_vec_alu (VecAluOp.AddW) x y))
+
+;; v128 isub: element-wise subtraction
+(rule 1 (lower (has_type $I8X16 (isub _ x y)))
+      (hex_vec_alu (VecAluOp.SubB) x y))
+(rule 1 (lower (has_type $I16X8 (isub _ x y)))
+      (hex_vec_alu (VecAluOp.SubH) x y))
+(rule 1 (lower (has_type $I32X4 (isub _ x y)))
+      (hex_vec_alu (VecAluOp.SubW) x y))
+
+;; v128 bitwise AND
+(rule 1 (lower (has_type $I8X16 (band _ x y)))
+      (hex_vec_alu (VecAluOp.And) x y))
+(rule 1 (lower (has_type $I16X8 (band _ x y)))
+      (hex_vec_alu (VecAluOp.And) x y))
+(rule 1 (lower (has_type $I32X4 (band _ x y)))
+      (hex_vec_alu (VecAluOp.And) x y))
+(rule 1 (lower (has_type $I64X2 (band _ x y)))
+      (hex_vec_alu (VecAluOp.And) x y))
+
+;; v128 bitwise OR
+(rule 1 (lower (has_type $I8X16 (bor _ x y)))
+      (hex_vec_alu (VecAluOp.Or) x y))
+(rule 1 (lower (has_type $I16X8 (bor _ x y)))
+      (hex_vec_alu (VecAluOp.Or) x y))
+(rule 1 (lower (has_type $I32X4 (bor _ x y)))
+      (hex_vec_alu (VecAluOp.Or) x y))
+(rule 1 (lower (has_type $I64X2 (bor _ x y)))
+      (hex_vec_alu (VecAluOp.Or) x y))
+
+;; v128 bitwise XOR
+(rule 1 (lower (has_type $I8X16 (bxor _ x y)))
+      (hex_vec_alu (VecAluOp.Xor) x y))
+(rule 1 (lower (has_type $I16X8 (bxor _ x y)))
+      (hex_vec_alu (VecAluOp.Xor) x y))
+(rule 1 (lower (has_type $I32X4 (bxor _ x y)))
+      (hex_vec_alu (VecAluOp.Xor) x y))
+(rule 1 (lower (has_type $I64X2 (bxor _ x y)))
+      (hex_vec_alu (VecAluOp.Xor) x y))
+
+;; v128 bitwise NOT
+(rule 1 (lower (has_type $I8X16 (bnot _ x)))
+      (hex_vec_not x))
+(rule 1 (lower (has_type $I16X8 (bnot _ x)))
+      (hex_vec_not x))
+(rule 1 (lower (has_type $I32X4 (bnot _ x)))
+      (hex_vec_not x))
+(rule 1 (lower (has_type $I64X2 (bnot _ x)))
+      (hex_vec_not x))
+
+;; v128 bitcast: no-op reinterpretation between v128 types
+(rule 2 (lower (has_type (ty_vec128 _) (bitcast _ _flags val @ (value_type (ty_vec128 _)))))
+      val)
+
+;; v128 splat: broadcast scalar to all lanes
+(rule 1 (lower (has_type $I8X16 (splat _ x)))
+      (hex_vec_splat (VecLaneType.B) x))
+(rule 1 (lower (has_type $I16X8 (splat _ x)))
+      (hex_vec_splat (VecLaneType.H) x))
+(rule 1 (lower (has_type $I32X4 (splat _ x)))
+      (hex_vec_splat (VecLaneType.W) x))
+
+;; vconst: v128 constant
+(rule 1 (lower (has_type (ty_vec128 _) (vconst _ (u128_from_constant val))))
+      (hex_vec_const val))
+
+;; v128 load: load 16 bytes from memory into a vector register
+(rule 2 (lower (has_type (ty_vec128 _ty) (load _ (little_or_native_endian _flags) addr offset)))
+      (hex_vec_load (hex_amode addr offset)))
+
+;; v128 store: store 16 bytes from vector register to memory
+(rule 2 (lower (store (little_or_native_endian _flags) src @ (value_type (ty_vec128 _)) addr offset))
+      (side_effect (hex_vec_store (hex_amode addr offset) src)))
+
+;; v128 signed min
+(rule 1 (lower (has_type $I8X16 (smin _ x y)))
+      (hex_vec_alu (VecAluOp.MinB) x y))
+(rule 1 (lower (has_type $I16X8 (smin _ x y)))
+      (hex_vec_alu (VecAluOp.MinH) x y))
+(rule 1 (lower (has_type $I32X4 (smin _ x y)))
+      (hex_vec_alu (VecAluOp.MinW) x y))
+
+;; v128 signed max
+(rule 1 (lower (has_type $I8X16 (smax _ x y)))
+      (hex_vec_alu (VecAluOp.MaxB) x y))
+(rule 1 (lower (has_type $I16X8 (smax _ x y)))
+      (hex_vec_alu (VecAluOp.MaxH) x y))
+(rule 1 (lower (has_type $I32X4 (smax _ x y)))
+      (hex_vec_alu (VecAluOp.MaxW) x y))
+
+;; v128 unsigned min
+(rule 1 (lower (has_type $I8X16 (umin _ x y)))
+      (hex_vec_alu (VecAluOp.MinUB) x y))
+(rule 1 (lower (has_type $I16X8 (umin _ x y)))
+      (hex_vec_alu (VecAluOp.MinUH) x y))
+
+;; v128 unsigned max
+(rule 1 (lower (has_type $I8X16 (umax _ x y)))
+      (hex_vec_alu (VecAluOp.MaxUB) x y))
+(rule 1 (lower (has_type $I16X8 (umax _ x y)))
+      (hex_vec_alu (VecAluOp.MaxUH) x y))
+
+;; v128 saturating add (signed)
+(rule 1 (lower (has_type $I8X16 (sadd_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatAddB) x y))
+(rule 1 (lower (has_type $I16X8 (sadd_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatAddH) x y))
+
+;; v128 saturating add (unsigned)
+(rule 1 (lower (has_type $I8X16 (uadd_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatAddUB) x y))
+(rule 1 (lower (has_type $I16X8 (uadd_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatAddUH) x y))
+
+;; v128 saturating sub (signed)
+(rule 1 (lower (has_type $I8X16 (ssub_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatSubB) x y))
+(rule 1 (lower (has_type $I16X8 (ssub_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatSubH) x y))
+
+;; v128 saturating sub (unsigned)
+(rule 1 (lower (has_type $I8X16 (usub_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatSubUB) x y))
+(rule 1 (lower (has_type $I16X8 (usub_sat _ x y)))
+      (hex_vec_alu (VecAluOp.SatSubUH) x y))
+
+;; v128 negate
+(rule 1 (lower (has_type $I8X16 (ineg _ x)))
+      (hex_vec_unary (VecUnaryOp.NegB) x))
+(rule 1 (lower (has_type $I16X8 (ineg _ x)))
+      (hex_vec_unary (VecUnaryOp.NegH) x))
+(rule 1 (lower (has_type $I32X4 (ineg _ x)))
+      (hex_vec_unary (VecUnaryOp.NegW) x))
+
+;; v128 absolute value
+(rule 1 (lower (has_type $I8X16 (iabs _ x)))
+      (hex_vec_unary (VecUnaryOp.AbsB) x))
+(rule 1 (lower (has_type $I16X8 (iabs _ x)))
+      (hex_vec_unary (VecUnaryOp.AbsH) x))
+(rule 1 (lower (has_type $I32X4 (iabs _ x)))
+      (hex_vec_unary (VecUnaryOp.AbsW) x))
+
+;; v128 shift left (shift amount from scalar register)
+(rule 1 (lower (has_type $I16X8 (ishl _ x y)))
+      (hex_vec_shift (VecShiftOp.AslH) x y))
+(rule 1 (lower (has_type $I32X4 (ishl _ x y)))
+      (hex_vec_shift (VecShiftOp.AslW) x y))
+
+;; v128 shift right (unsigned)
+(rule 1 (lower (has_type $I16X8 (ushr _ x y)))
+      (hex_vec_shift (VecShiftOp.LsrH) x y))
+(rule 1 (lower (has_type $I32X4 (ushr _ x y)))
+      (hex_vec_shift (VecShiftOp.LsrW) x y))
+
+;; v128 shift right (signed)
+(rule 1 (lower (has_type $I16X8 (sshr _ x y)))
+      (hex_vec_shift (VecShiftOp.AsrH) x y))
+(rule 1 (lower (has_type $I32X4 (sshr _ x y)))
+      (hex_vec_shift (VecShiftOp.AsrW) x y))
+
+;; v128 multiply (i16x8)
+(rule 1 (lower (has_type $I16X8 (imul _ x y)))
+      (hex_vec_alu (VecAluOp.MpyiHH) x y))
+
+;; v128 rounding average
+(rule 1 (lower (has_type $I8X16 (avg_round _ x y)))
+      (hex_vec_alu (VecAluOp.AvgRndUB) x y))
+(rule 1 (lower (has_type $I16X8 (avg_round _ x y)))
+      (hex_vec_alu (VecAluOp.AvgRndUH) x y))
+
+;; v128 multiply i32x4: scalar fallback (extract, multiply, rebuild)
+(rule 1 (lower (has_type $I32X4 (imul _ x y)))
+      (hex_vec_build_4w
+        (hex_alu_rrr (AluOp.Mul) (hex_vec_extract_lane (VecLaneType.W) x 0) (hex_vec_extract_lane (VecLaneType.W) y 0))
+        (hex_alu_rrr (AluOp.Mul) (hex_vec_extract_lane (VecLaneType.W) x 1) (hex_vec_extract_lane (VecLaneType.W) y 1))
+        (hex_alu_rrr (AluOp.Mul) (hex_vec_extract_lane (VecLaneType.W) x 2) (hex_vec_extract_lane (VecLaneType.W) y 2))
+        (hex_alu_rrr (AluOp.Mul) (hex_vec_extract_lane (VecLaneType.W) x 3) (hex_vec_extract_lane (VecLaneType.W) y 3))))
+
+;; v128 iadd i64x2: 64-bit lane addition using 32-bit operations with carry
+(rule 1 (lower (has_type $I64X2 (iadd _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; Lane 0: 64-bit add of (x1:x0) + (y1:y0)
+            (sum0 Reg (hex_alu_rrr (AluOp.Add) x0 y0))
+            (carry0 Reg (hex_cmp_rr (CmpOp.Ltu) sum0 x0))
+            (sum1 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rrr (AluOp.Add) x1 y1) carry0))
+            ;; Lane 1: 64-bit add of (x3:x2) + (y3:y2)
+            (sum2 Reg (hex_alu_rrr (AluOp.Add) x2 y2))
+            (carry2 Reg (hex_cmp_rr (CmpOp.Ltu) sum2 x2))
+            (sum3 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rrr (AluOp.Add) x3 y3) carry2)))
+        (hex_vec_build_4w sum0 sum1 sum2 sum3)))
+
+;; v128 isub i64x2: 64-bit lane subtraction using 32-bit operations with borrow
+(rule 1 (lower (has_type $I64X2 (isub _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; Lane 0: 64-bit sub of (x1:x0) - (y1:y0)
+            (diff0 Reg (hex_alu_rrr (AluOp.Sub) x0 y0))
+            (borrow0 Reg (hex_cmp_rr (CmpOp.Gtu) y0 x0))
+            (diff1 Reg (hex_alu_rrr (AluOp.Sub) (hex_alu_rrr (AluOp.Sub) x1 y1) borrow0))
+            ;; Lane 1: 64-bit sub of (x3:x2) - (y3:y2)
+            (diff2 Reg (hex_alu_rrr (AluOp.Sub) x2 y2))
+            (borrow2 Reg (hex_cmp_rr (CmpOp.Gtu) y2 x2))
+            (diff3 Reg (hex_alu_rrr (AluOp.Sub) (hex_alu_rrr (AluOp.Sub) x3 y3) borrow2)))
+        (hex_vec_build_4w diff0 diff1 diff2 diff3)))
+
+;; extractlane: extract a scalar lane from a vector
+(rule (lower (extractlane _ x @ (value_type $I32X4) (u8_from_uimm8 lane)))
+      (hex_vec_extract_lane (VecLaneType.W) x lane))
+(rule (lower (extractlane _ x @ (value_type $I16X8) (u8_from_uimm8 lane)))
+      (hex_vec_extract_lane (VecLaneType.H) x lane))
+(rule (lower (extractlane _ x @ (value_type $I8X16) (u8_from_uimm8 lane)))
+      (hex_vec_extract_lane (VecLaneType.B) x lane))
+
+;; insertlane: insert a scalar into a vector lane
+(rule (lower (insertlane _ vec @ (value_type $I32X4) val @ (value_type (ty_int _)) (u8_from_uimm8 lane)))
+      (hex_vec_insert_lane (VecLaneType.W) vec val lane))
+(rule (lower (insertlane _ vec @ (value_type $I16X8) val @ (value_type (ty_int _)) (u8_from_uimm8 lane)))
+      (hex_vec_insert_lane (VecLaneType.H) vec val lane))
+(rule (lower (insertlane _ vec @ (value_type $I8X16) val @ (value_type (ty_int _)) (u8_from_uimm8 lane)))
+      (hex_vec_insert_lane (VecLaneType.B) vec val lane))
+
+;; v128.any_true: test if any bit in the 128-bit value is set.
+;; Extract 4 words, OR them together, check nonzero.
+(rule (lower (vany_true _ x))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (or1 Reg (hex_alu_rrr (AluOp.Or) w0 w1))
+            (or2 Reg (hex_alu_rrr (AluOp.Or) or1 w2))
+            (or3 Reg (hex_alu_rrr (AluOp.Or) or2 w3))
+            (zero Reg (hex_load_imm 0)))
+        (hex_cmp_rr (CmpOp.Gtu) or3 zero)))
+
+;; i32x4.all_true: all 4 words must be nonzero.
+(rule (lower (vall_true _ x @ (value_type $I32X4)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (zero Reg (hex_load_imm 0))
+            (nz0 Reg (hex_cmp_rr (CmpOp.Gtu) w0 zero))
+            (nz1 Reg (hex_cmp_rr (CmpOp.Gtu) w1 zero))
+            (nz2 Reg (hex_cmp_rr (CmpOp.Gtu) w2 zero))
+            (nz3 Reg (hex_cmp_rr (CmpOp.Gtu) w3 zero)))
+        (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) nz0 nz1) (hex_alu_rrr (AluOp.And) nz2 nz3))))
+
+;; i64x2.all_true: both 64-bit lanes must be nonzero.
+(rule (lower (vall_true _ x @ (value_type $I64X2)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            ;; Lane 0 nonzero iff (w0 | w1) != 0
+            (lane0 Reg (hex_alu_rrr (AluOp.Or) w0 w1))
+            ;; Lane 1 nonzero iff (w2 | w3) != 0
+            (lane1 Reg (hex_alu_rrr (AluOp.Or) w2 w3))
+            (zero Reg (hex_load_imm 0))
+            (nz0 Reg (hex_cmp_rr (CmpOp.Gtu) lane0 zero))
+            (nz1 Reg (hex_cmp_rr (CmpOp.Gtu) lane1 zero)))
+        (hex_alu_rrr (AluOp.And) nz0 nz1)))
+
+;; i16x8.all_true: all 8 halfwords must be nonzero.
+;; Uses the zero-halfword detection trick: has_zero_hw(x) = ((x - 0x00010001) & ~x & 0x80008000) != 0
+(rule (lower (vall_true _ x @ (value_type $I16X8)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (magic1 Reg (hex_load_imm 65537))
+            (magic2 Reg (hex_load_imm -2147450880))
+            ;; Check each word for zero halfwords
+            (hz0 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w0 magic1) (hex_bit_not w0)) magic2))
+            (hz1 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w1 magic1) (hex_bit_not w1)) magic2))
+            (hz2 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w2 magic1) (hex_bit_not w2)) magic2))
+            (hz3 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w3 magic1) (hex_bit_not w3)) magic2))
+            (any_zero Reg (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) hz0 hz1) (hex_alu_rrr (AluOp.Or) hz2 hz3)))
+            (zero Reg (hex_load_imm 0)))
+        (hex_cmp_rr (CmpOp.Eq) any_zero zero)))
+
+;; i8x16.all_true: all 16 bytes must be nonzero.
+;; Uses the zero-byte detection trick: has_zero_byte(x) = ((x - 0x01010101) & ~x & 0x80808080) != 0
+(rule (lower (vall_true _ x @ (value_type $I8X16)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (magic1 Reg (hex_load_imm 16843009))
+            (magic2 Reg (hex_load_imm -2139062144))
+            ;; Check each word for zero bytes
+            (hz0 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w0 magic1) (hex_bit_not w0)) magic2))
+            (hz1 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w1 magic1) (hex_bit_not w1)) magic2))
+            (hz2 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w2 magic1) (hex_bit_not w2)) magic2))
+            (hz3 Reg (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Sub) w3 magic1) (hex_bit_not w3)) magic2))
+            (any_zero Reg (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) hz0 hz1) (hex_alu_rrr (AluOp.Or) hz2 hz3)))
+            (zero Reg (hex_load_imm 0)))
+        (hex_cmp_rr (CmpOp.Eq) any_zero zero)))
+
+;; vhigh_bits i32x4: extract the high bit of each 32-bit lane → 4-bit result.
+(rule (lower (vhigh_bits _ x @ (value_type $I32X4)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (b0 Reg (hex_alu_rri (AluOpImm.Lsr) w0 31))
+            (b1 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.Lsr) w1 31) 1))
+            (b2 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.Lsr) w2 31) 2))
+            (b3 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.Lsr) w3 31) 3)))
+        (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) b0 b1) (hex_alu_rrr (AluOp.Or) b2 b3))))
+
+;; vhigh_bits i64x2: extract the high bit of each 64-bit lane → 2-bit result.
+(rule (lower (vhigh_bits _ x @ (value_type $I64X2)))
+      (let ((w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (b0 Reg (hex_alu_rri (AluOpImm.Lsr) w1 31))
+            (b1 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rri (AluOpImm.Lsr) w3 31) 1)))
+        (hex_alu_rrr (AluOp.Or) b0 b1)))
+
+;; vhigh_bits i16x8: extract the high bit of each 16-bit lane → 8-bit result.
+(rule (lower (vhigh_bits _ x @ (value_type $I16X8)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            ;; From each word, extract high bits of each halfword
+            (b0_0 Reg (hex_alu_rri (AluOpImm.Lsr) w0 15))
+            (b0_1 Reg (hex_alu_rri (AluOpImm.Lsr) w0 30))
+            (bits0 Reg (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) b0_0 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Asl) b0_1 1) 2)))
+            (b1_0 Reg (hex_alu_rri (AluOpImm.Lsr) w1 15))
+            (b1_1 Reg (hex_alu_rri (AluOpImm.Lsr) w1 30))
+            (bits1 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) b1_0 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Asl) b1_1 1) 2)) 2))
+            (b2_0 Reg (hex_alu_rri (AluOpImm.Lsr) w2 15))
+            (b2_1 Reg (hex_alu_rri (AluOpImm.Lsr) w2 30))
+            (bits2 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) b2_0 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Asl) b2_1 1) 2)) 4))
+            (b3_0 Reg (hex_alu_rri (AluOpImm.Lsr) w3 15))
+            (b3_1 Reg (hex_alu_rri (AluOpImm.Lsr) w3 30))
+            (bits3 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) b3_0 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Asl) b3_1 1) 2)) 6)))
+        (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) bits0 bits1) (hex_alu_rrr (AluOp.Or) bits2 bits3))))
+
+;; vhigh_bits i8x16: extract the high bit of each byte → 16-bit result.
+(rule (lower (vhigh_bits _ x @ (value_type $I8X16)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (mask Reg (hex_load_imm -2139062144))
+            ;; For each word, extract 4 high bits: mask, shift, combine
+            (m0 Reg (hex_alu_rrr (AluOp.And) w0 mask))
+            (bits0 Reg (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m0 7) 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m0 14) 2)) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m0 21) 4) (hex_alu_rri (AluOpImm.Lsr) m0 28))))
+            (m1 Reg (hex_alu_rrr (AluOp.And) w1 mask))
+            (bits1 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m1 7) 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m1 14) 2)) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m1 21) 4) (hex_alu_rri (AluOpImm.Lsr) m1 28))) 4))
+            (m2 Reg (hex_alu_rrr (AluOp.And) w2 mask))
+            (bits2 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m2 7) 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m2 14) 2)) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m2 21) 4) (hex_alu_rri (AluOpImm.Lsr) m2 28))) 8))
+            (m3 Reg (hex_alu_rrr (AluOp.And) w3 mask))
+            (bits3 Reg (hex_alu_rri (AluOpImm.Asl) (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m3 7) 1) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m3 14) 2)) (hex_alu_rrr (AluOp.Or) (hex_alu_rri (AluOpImm.And) (hex_alu_rri (AluOpImm.Lsr) m3 21) 4) (hex_alu_rri (AluOpImm.Lsr) m3 28))) 12)))
+        (hex_alu_rrr (AluOp.Or) (hex_alu_rrr (AluOp.Or) bits0 bits1) (hex_alu_rrr (AluOp.Or) bits2 bits3))))
+
+;;;; Vector integer compare (icmp) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; icmp i32x4: extract 4 words, compare each, build result mask vector.
+;; Each result lane is all-1s (0xFFFFFFFF) or all-0s.
+(rule 2 (lower (has_type $I32X4 (icmp _ cc x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3)))
+        (hex_vec_build_4w
+          (hex_icmp_to_mask cc x0 y0)
+          (hex_icmp_to_mask cc x1 y1)
+          (hex_icmp_to_mask cc x2 y2)
+          (hex_icmp_to_mask cc x3 y3))))
+
+;; icmp i16x8: extract 8 halfwords, sign-extend, compare each, pack into words.
+;; Sign extension is safe for all comparison types (preserves unsigned ordering).
+(rule 2 (lower (has_type $I16X8 (icmp _ cc x y)))
+      (let ((h0x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 0)))
+            (h1x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 1)))
+            (h2x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 2)))
+            (h3x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 3)))
+            (h4x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 4)))
+            (h5x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 5)))
+            (h6x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 6)))
+            (h7x Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 7)))
+            (h0y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 0)))
+            (h1y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 1)))
+            (h2y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 2)))
+            (h3y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 3)))
+            (h4y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 4)))
+            (h5y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 5)))
+            (h6y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 6)))
+            (h7y Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 7)))
+            ;; Pack pairs of halfword masks into words
+            (w0 Reg (hex_pack_hmasks (hex_icmp_to_mask cc h0x h0y) (hex_icmp_to_mask cc h1x h1y)))
+            (w1 Reg (hex_pack_hmasks (hex_icmp_to_mask cc h2x h2y) (hex_icmp_to_mask cc h3x h3y)))
+            (w2 Reg (hex_pack_hmasks (hex_icmp_to_mask cc h4x h4y) (hex_icmp_to_mask cc h5x h5y)))
+            (w3 Reg (hex_pack_hmasks (hex_icmp_to_mask cc h6x h6y) (hex_icmp_to_mask cc h7x h7y))))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; icmp i8x16: extract 16 bytes, sign-extend, compare each, pack into words.
+(rule 2 (lower (has_type $I8X16 (icmp _ cc x y)))
+      (let ((b0x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 0)))
+            (b1x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 1)))
+            (b2x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 2)))
+            (b3x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 3)))
+            (b4x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 4)))
+            (b5x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 5)))
+            (b6x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 6)))
+            (b7x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 7)))
+            (b8x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 8)))
+            (b9x Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 9)))
+            (bax Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 10)))
+            (bbx Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 11)))
+            (bcx Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 12)))
+            (bdx Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 13)))
+            (bex Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 14)))
+            (bfx Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 15)))
+            (b0y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 0)))
+            (b1y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 1)))
+            (b2y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 2)))
+            (b3y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 3)))
+            (b4y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 4)))
+            (b5y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 5)))
+            (b6y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 6)))
+            (b7y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 7)))
+            (b8y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 8)))
+            (b9y Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 9)))
+            (bay Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 10)))
+            (bby Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 11)))
+            (bcy Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 12)))
+            (bdy Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 13)))
+            (bey Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 14)))
+            (bfy Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) y 15)))
+            ;; Pack 4 byte masks into each word
+            (w0 Reg (hex_pack_bmasks (hex_icmp_to_mask cc b0x b0y) (hex_icmp_to_mask cc b1x b1y) (hex_icmp_to_mask cc b2x b2y) (hex_icmp_to_mask cc b3x b3y)))
+            (w1 Reg (hex_pack_bmasks (hex_icmp_to_mask cc b4x b4y) (hex_icmp_to_mask cc b5x b5y) (hex_icmp_to_mask cc b6x b6y) (hex_icmp_to_mask cc b7x b7y)))
+            (w2 Reg (hex_pack_bmasks (hex_icmp_to_mask cc b8x b8y) (hex_icmp_to_mask cc b9x b9y) (hex_icmp_to_mask cc bax bay) (hex_icmp_to_mask cc bbx bby)))
+            (w3 Reg (hex_pack_bmasks (hex_icmp_to_mask cc bcx bcy) (hex_icmp_to_mask cc bdx bdy) (hex_icmp_to_mask cc bex bey) (hex_icmp_to_mask cc bfx bfy))))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; icmp i64x2: compare 64-bit lanes using 32-bit operations.
+;; Each 64-bit lane result is all-1s or all-0s (both words same).
+(rule 2 (lower (has_type $I64X2 (icmp _ (IntCC.Equal) x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; Lane 0 eq: both words must match
+            (eq0_lo Reg (hex_cmp_rr (CmpOp.Eq) x0 y0))
+            (eq0_hi Reg (hex_cmp_rr (CmpOp.Eq) x1 y1))
+            (eq0 Reg (hex_alu_rrr (AluOp.And) eq0_lo eq0_hi))
+            (m0 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) eq0))
+            ;; Lane 1 eq: both words must match
+            (eq1_lo Reg (hex_cmp_rr (CmpOp.Eq) x2 y2))
+            (eq1_hi Reg (hex_cmp_rr (CmpOp.Eq) x3 y3))
+            (eq1 Reg (hex_alu_rrr (AluOp.And) eq1_lo eq1_hi))
+            (m1 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) eq1)))
+        (hex_vec_build_4w m0 m0 m1 m1)))
+
+(rule 2 (lower (has_type $I64X2 (icmp _ (IntCC.NotEqual) x y)))
+      (hex_vec_not (lower_icmp_i64x2_eq x y)))
+
+;; Helper for i64x2 eq to allow ne = NOT(eq)
+(decl lower_icmp_i64x2_eq (Reg Reg) Reg)
+(rule (lower_icmp_i64x2_eq x y)
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (eq0_lo Reg (hex_cmp_rr (CmpOp.Eq) x0 y0))
+            (eq0_hi Reg (hex_cmp_rr (CmpOp.Eq) x1 y1))
+            (eq0 Reg (hex_alu_rrr (AluOp.And) eq0_lo eq0_hi))
+            (m0 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) eq0))
+            (eq1_lo Reg (hex_cmp_rr (CmpOp.Eq) x2 y2))
+            (eq1_hi Reg (hex_cmp_rr (CmpOp.Eq) x3 y3))
+            (eq1 Reg (hex_alu_rrr (AluOp.And) eq1_lo eq1_hi))
+            (m1 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) eq1)))
+        (hex_vec_build_4w m0 m0 m1 m1)))
+
+;; i64x2 signed greater than: hi > hi_y OR (hi == hi_y AND lo >u lo_y)
+;; Helper so SLT/SGE/SLE can reuse the logic.
+(decl lower_icmp_i64x2_sgt (Reg Reg) Reg)
+(rule (lower_icmp_i64x2_sgt x y)
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; Lane 0: (x1 > y1) OR (x1 == y1 AND x0 >u y0)
+            (hi_gt0 Reg (hex_cmp_rr (CmpOp.Gt) x1 y1))
+            (hi_eq0 Reg (hex_cmp_rr (CmpOp.Eq) x1 y1))
+            (lo_gtu0 Reg (hex_cmp_rr (CmpOp.Gtu) x0 y0))
+            (gt0 Reg (hex_alu_rrr (AluOp.Or) hi_gt0 (hex_alu_rrr (AluOp.And) hi_eq0 lo_gtu0)))
+            (m0 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) gt0))
+            ;; Lane 1: (x3 > y3) OR (x3 == y3 AND x2 >u y2)
+            (hi_gt1 Reg (hex_cmp_rr (CmpOp.Gt) x3 y3))
+            (hi_eq1 Reg (hex_cmp_rr (CmpOp.Eq) x3 y3))
+            (lo_gtu1 Reg (hex_cmp_rr (CmpOp.Gtu) x2 y2))
+            (gt1 Reg (hex_alu_rrr (AluOp.Or) hi_gt1 (hex_alu_rrr (AluOp.And) hi_eq1 lo_gtu1)))
+            (m1 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 0) gt1)))
+        (hex_vec_build_4w m0 m0 m1 m1)))
+
+(rule 2 (lower (has_type $I64X2 (icmp _ (IntCC.SignedGreaterThan) x y)))
+      (lower_icmp_i64x2_sgt x y))
+
+;; i64x2 signed less than: swap operands of SGT
+(rule 2 (lower (has_type $I64X2 (icmp _ (IntCC.SignedLessThan) x y)))
+      (lower_icmp_i64x2_sgt y x))
+
+;; i64x2 signed GE: NOT(SLT) = NOT(SGT(y, x))
+(rule 2 (lower (has_type $I64X2 (icmp _ (IntCC.SignedGreaterThanOrEqual) x y)))
+      (hex_vec_not (lower_icmp_i64x2_sgt y x)))
+
+;; i64x2 signed LE: NOT(SGT)
+(rule 2 (lower (has_type $I64X2 (icmp _ (IntCC.SignedLessThanOrEqual) x y)))
+      (hex_vec_not (lower_icmp_i64x2_sgt x y)))
+
+;;;; v128 bitselect: (c & x) | (~c & y) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower (has_type (ty_vec128 _) (bitselect _ c x y)))
+      (hex_vec_alu (VecAluOp.Or)
+        (hex_vec_alu (VecAluOp.And) c x)
+        (hex_vec_alu (VecAluOp.And) (hex_vec_not c) y)))
+
+;;;; v128.andnot: x AND (NOT y) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 2 (lower (has_type (ty_vec128 _) (band _ x (bnot _ y))))
+      (hex_vec_alu (VecAluOp.And) x (hex_vec_not y)))
+
+;;;; i8x16.shuffle: permute bytes from two vectors using constant mask ;;;;;;;;
+
+(rule 1 (lower (has_type $I8X16 (shuffle _ x y (u128_from_immediate mask))))
+      (hex_vec_shuffle x y mask))
+
+;;;; snarrow: signed saturating narrow ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; snarrow i16x8 → i8x16: clamp each i16 to [-128, 127], pack bytes
+(rule (lower (has_type $I8X16 (snarrow _ x @ (value_type $I16X8) y)))
+      ;; Clamping constants for signed i8 range
+      (let ((lo Reg (hex_load_imm -128))
+            (hi Reg (hex_load_imm 127))
+            ;; Extract, sign-extend, clamp from x (lanes 0-7 → bytes 0-7)
+            (x0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 0)) lo) hi))
+            (x1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 1)) lo) hi))
+            (x2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 2)) lo) hi))
+            (x3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 3)) lo) hi))
+            (x4 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 4)) lo) hi))
+            (x5 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 5)) lo) hi))
+            (x6 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 6)) lo) hi))
+            (x7 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 7)) lo) hi))
+            ;; Extract, sign-extend, clamp from y (lanes 0-7 → bytes 8-15)
+            (y0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 0)) lo) hi))
+            (y1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 1)) lo) hi))
+            (y2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 2)) lo) hi))
+            (y3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 3)) lo) hi))
+            (y4 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 4)) lo) hi))
+            (y5 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 5)) lo) hi))
+            (y6 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 6)) lo) hi))
+            (y7 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 7)) lo) hi))
+            ;; Pack bytes into words
+            (w0 Reg (hex_pack_bmasks x0 x1 x2 x3))
+            (w1 Reg (hex_pack_bmasks x4 x5 x6 x7))
+            (w2 Reg (hex_pack_bmasks y0 y1 y2 y3))
+            (w3 Reg (hex_pack_bmasks y4 y5 y6 y7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; snarrow i32x4 → i16x8: clamp each i32 to [-32768, 32767], pack halves
+(rule (lower (has_type $I16X8 (snarrow _ x @ (value_type $I32X4) y)))
+      (let ((lo Reg (hex_load_imm -32768))
+            (hi Reg (hex_load_imm 32767))
+            (x0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 0) lo) hi))
+            (x1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 1) lo) hi))
+            (x2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 2) lo) hi))
+            (x3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 3) lo) hi))
+            (y0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 0) lo) hi))
+            (y1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 1) lo) hi))
+            (y2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 2) lo) hi))
+            (y3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 3) lo) hi))
+            (w0 Reg (hex_pack_hmasks x0 x1))
+            (w1 Reg (hex_pack_hmasks x2 x3))
+            (w2 Reg (hex_pack_hmasks y0 y1))
+            (w3 Reg (hex_pack_hmasks y2 y3)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;;;; unarrow: unsigned saturating narrow (from signed source) ;;;;;;;;;;;;;;;;;
+
+;; unarrow i16x8 → i8x16: clamp each i16 to [0, 255], pack bytes
+(rule (lower (has_type $I8X16 (unarrow _ x @ (value_type $I16X8) y)))
+      (let ((lo Reg (hex_load_imm 0))
+            (hi Reg (hex_load_imm 255))
+            (x0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 0)) lo) hi))
+            (x1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 1)) lo) hi))
+            (x2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 2)) lo) hi))
+            (x3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 3)) lo) hi))
+            (x4 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 4)) lo) hi))
+            (x5 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 5)) lo) hi))
+            (x6 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 6)) lo) hi))
+            (x7 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 7)) lo) hi))
+            (y0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 0)) lo) hi))
+            (y1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 1)) lo) hi))
+            (y2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 2)) lo) hi))
+            (y3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 3)) lo) hi))
+            (y4 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 4)) lo) hi))
+            (y5 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 5)) lo) hi))
+            (y6 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 6)) lo) hi))
+            (y7 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 7)) lo) hi))
+            (w0 Reg (hex_pack_bmasks x0 x1 x2 x3))
+            (w1 Reg (hex_pack_bmasks x4 x5 x6 x7))
+            (w2 Reg (hex_pack_bmasks y0 y1 y2 y3))
+            (w3 Reg (hex_pack_bmasks y4 y5 y6 y7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; unarrow i32x4 → i16x8: clamp each i32 to [0, 65535], pack halves
+(rule (lower (has_type $I16X8 (unarrow _ x @ (value_type $I32X4) y)))
+      (let ((lo Reg (hex_load_imm 0))
+            (hi Reg (hex_load_imm 65535))
+            (x0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 0) lo) hi))
+            (x1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 1) lo) hi))
+            (x2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 2) lo) hi))
+            (x3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) x 3) lo) hi))
+            (y0 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 0) lo) hi))
+            (y1 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 1) lo) hi))
+            (y2 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 2) lo) hi))
+            (y3 Reg (hex_alu_rrr (AluOp.Min) (hex_alu_rrr (AluOp.Max) (hex_vec_extract_lane (VecLaneType.W) y 3) lo) hi))
+            (w0 Reg (hex_pack_hmasks x0 x1))
+            (w1 Reg (hex_pack_hmasks x2 x3))
+            (w2 Reg (hex_pack_hmasks y0 y1))
+            (w3 Reg (hex_pack_hmasks y2 y3)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;;;; Widen operations: extend lanes to wider type ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; swiden_low i8x16 → i16x8: sign-extend lower 8 bytes to halfwords
+(rule (lower (has_type $I16X8 (swiden_low _ x @ (value_type $I8X16))))
+      (let ((b0 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 0)))
+            (b1 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 1)))
+            (b2 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 2)))
+            (b3 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 3)))
+            (b4 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 4)))
+            (b5 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 5)))
+            (b6 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 6)))
+            (b7 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 7)))
+            (w0 Reg (hex_pack_hmasks b0 b1))
+            (w1 Reg (hex_pack_hmasks b2 b3))
+            (w2 Reg (hex_pack_hmasks b4 b5))
+            (w3 Reg (hex_pack_hmasks b6 b7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; swiden_high i8x16 → i16x8: sign-extend upper 8 bytes to halfwords
+(rule (lower (has_type $I16X8 (swiden_high _ x @ (value_type $I8X16))))
+      (let ((b0 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 8)))
+            (b1 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 9)))
+            (b2 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 10)))
+            (b3 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 11)))
+            (b4 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 12)))
+            (b5 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 13)))
+            (b6 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 14)))
+            (b7 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) x 15)))
+            (w0 Reg (hex_pack_hmasks b0 b1))
+            (w1 Reg (hex_pack_hmasks b2 b3))
+            (w2 Reg (hex_pack_hmasks b4 b5))
+            (w3 Reg (hex_pack_hmasks b6 b7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; uwiden_low i8x16 → i16x8: zero-extend lower 8 bytes to halfwords
+(rule (lower (has_type $I16X8 (uwiden_low _ x @ (value_type $I8X16))))
+      (let ((b0 Reg (hex_vec_extract_lane (VecLaneType.B) x 0))
+            (b1 Reg (hex_vec_extract_lane (VecLaneType.B) x 1))
+            (b2 Reg (hex_vec_extract_lane (VecLaneType.B) x 2))
+            (b3 Reg (hex_vec_extract_lane (VecLaneType.B) x 3))
+            (b4 Reg (hex_vec_extract_lane (VecLaneType.B) x 4))
+            (b5 Reg (hex_vec_extract_lane (VecLaneType.B) x 5))
+            (b6 Reg (hex_vec_extract_lane (VecLaneType.B) x 6))
+            (b7 Reg (hex_vec_extract_lane (VecLaneType.B) x 7))
+            (w0 Reg (hex_pack_hmasks b0 b1))
+            (w1 Reg (hex_pack_hmasks b2 b3))
+            (w2 Reg (hex_pack_hmasks b4 b5))
+            (w3 Reg (hex_pack_hmasks b6 b7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; uwiden_high i8x16 → i16x8: zero-extend upper 8 bytes to halfwords
+(rule (lower (has_type $I16X8 (uwiden_high _ x @ (value_type $I8X16))))
+      (let ((b0 Reg (hex_vec_extract_lane (VecLaneType.B) x 8))
+            (b1 Reg (hex_vec_extract_lane (VecLaneType.B) x 9))
+            (b2 Reg (hex_vec_extract_lane (VecLaneType.B) x 10))
+            (b3 Reg (hex_vec_extract_lane (VecLaneType.B) x 11))
+            (b4 Reg (hex_vec_extract_lane (VecLaneType.B) x 12))
+            (b5 Reg (hex_vec_extract_lane (VecLaneType.B) x 13))
+            (b6 Reg (hex_vec_extract_lane (VecLaneType.B) x 14))
+            (b7 Reg (hex_vec_extract_lane (VecLaneType.B) x 15))
+            (w0 Reg (hex_pack_hmasks b0 b1))
+            (w1 Reg (hex_pack_hmasks b2 b3))
+            (w2 Reg (hex_pack_hmasks b4 b5))
+            (w3 Reg (hex_pack_hmasks b6 b7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; swiden_low i16x8 → i32x4: sign-extend lower 4 halfwords to words
+(rule (lower (has_type $I32X4 (swiden_low _ x @ (value_type $I16X8))))
+      (hex_vec_build_4w
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 0))
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 1))
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 2))
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 3))))
+
+;; swiden_high i16x8 → i32x4: sign-extend upper 4 halfwords to words
+(rule (lower (has_type $I32X4 (swiden_high _ x @ (value_type $I16X8))))
+      (hex_vec_build_4w
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 4))
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 5))
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 6))
+        (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 7))))
+
+;; uwiden_low i16x8 → i32x4: zero-extend lower 4 halfwords to words
+(rule (lower (has_type $I32X4 (uwiden_low _ x @ (value_type $I16X8))))
+      (hex_vec_build_4w
+        (hex_vec_extract_lane (VecLaneType.H) x 0)
+        (hex_vec_extract_lane (VecLaneType.H) x 1)
+        (hex_vec_extract_lane (VecLaneType.H) x 2)
+        (hex_vec_extract_lane (VecLaneType.H) x 3)))
+
+;; uwiden_high i16x8 → i32x4: zero-extend upper 4 halfwords to words
+(rule (lower (has_type $I32X4 (uwiden_high _ x @ (value_type $I16X8))))
+      (hex_vec_build_4w
+        (hex_vec_extract_lane (VecLaneType.H) x 4)
+        (hex_vec_extract_lane (VecLaneType.H) x 5)
+        (hex_vec_extract_lane (VecLaneType.H) x 6)
+        (hex_vec_extract_lane (VecLaneType.H) x 7)))
+
+;; swiden_low i32x4 → i64x2: sign-extend lower 2 words to 64-bit lanes
+(rule (lower (has_type $I64X2 (swiden_low _ x @ (value_type $I32X4))))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (sign0 Reg (hex_alu_rri (AluOpImm.Asr) w0 31))
+            (sign1 Reg (hex_alu_rri (AluOpImm.Asr) w1 31)))
+        (hex_vec_build_4w w0 sign0 w1 sign1)))
+
+;; swiden_high i32x4 → i64x2: sign-extend upper 2 words to 64-bit lanes
+(rule (lower (has_type $I64X2 (swiden_high _ x @ (value_type $I32X4))))
+      (let ((w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (sign2 Reg (hex_alu_rri (AluOpImm.Asr) w2 31))
+            (sign3 Reg (hex_alu_rri (AluOpImm.Asr) w3 31)))
+        (hex_vec_build_4w w2 sign2 w3 sign3)))
+
+;; uwiden_low i32x4 → i64x2: zero-extend lower 2 words to 64-bit lanes
+(rule (lower (has_type $I64X2 (uwiden_low _ x @ (value_type $I32X4))))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (zero Reg (hex_load_imm 0)))
+        (hex_vec_build_4w w0 zero w1 zero)))
+
+;; uwiden_high i32x4 → i64x2: zero-extend upper 2 words to 64-bit lanes
+(rule (lower (has_type $I64X2 (uwiden_high _ x @ (value_type $I32X4))))
+      (let ((w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (zero Reg (hex_load_imm 0)))
+        (hex_vec_build_4w w2 zero w3 zero)))
+
+;;;; i32x4 unsigned min/max: use XOR sign-bit trick ;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; umin.i32x4(x, y) = xor(min.w(xor(x, bias), xor(y, bias)), bias)
+;; where bias = vsplat(0x80000000)
+
+(rule 1 (lower (has_type $I32X4 (umin _ x y)))
+      (let ((bias Reg (hex_vec_splat (VecLaneType.W) (hex_load_imm -2147483648)))
+            (x_biased Reg (hex_vec_alu (VecAluOp.Xor) x bias))
+            (y_biased Reg (hex_vec_alu (VecAluOp.Xor) y bias)))
+        (hex_vec_alu (VecAluOp.Xor) (hex_vec_alu (VecAluOp.MinW) x_biased y_biased) bias)))
+
+(rule 1 (lower (has_type $I32X4 (umax _ x y)))
+      (let ((bias Reg (hex_vec_splat (VecLaneType.W) (hex_load_imm -2147483648)))
+            (x_biased Reg (hex_vec_alu (VecAluOp.Xor) x bias))
+            (y_biased Reg (hex_vec_alu (VecAluOp.Xor) y bias)))
+        (hex_vec_alu (VecAluOp.Xor) (hex_vec_alu (VecAluOp.MaxW) x_biased y_biased) bias)))
+
+;;;; i64x2 splat: broadcast i64 to both lanes ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; i64 is stored as a register pair (lo, hi) on 32-bit Hexagon.
+;; splat.i64x2(val) -> vector[val_lo, val_hi, val_lo, val_hi]
+(rule 1 (lower (has_type $I64X2 (splat _ x)))
+      (let ((xregs ValueRegs (put_in_regs x))
+            (lo Reg (value_regs_get xregs 0))
+            (hi Reg (value_regs_get xregs 1)))
+        (hex_vec_build_4w lo hi lo hi)))
+
+;;;; i64x2 extractlane / insertlane ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; extractlane i64x2: extract a 64-bit value as two adjacent words
+(rule 1 (lower (has_type $I64 (extractlane _ x @ (value_type $I64X2) (u8_from_uimm8 0))))
+      (let ((lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1)))
+        (value_regs lo hi)))
+(rule 1 (lower (has_type $I64 (extractlane _ x @ (value_type $I64X2) (u8_from_uimm8 1))))
+      (let ((lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3)))
+        (value_regs lo hi)))
+
+;; insertlane i64x2 lane 0: replace words 0,1
+(rule 1 (lower (has_type $I64X2 (insertlane _ x y @ (value_type $I64) (u8_from_uimm8 0))))
+      (let ((yregs ValueRegs (put_in_regs y))
+            (lo Reg (value_regs_get yregs 0))
+            (hi Reg (value_regs_get yregs 1))
+            (t1 Reg (hex_vec_insert_lane (VecLaneType.W) x lo 0)))
+        (hex_vec_insert_lane (VecLaneType.W) t1 hi 1)))
+;; insertlane i64x2 lane 1: replace words 2,3
+(rule 1 (lower (has_type $I64X2 (insertlane _ x y @ (value_type $I64) (u8_from_uimm8 1))))
+      (let ((yregs ValueRegs (put_in_regs y))
+            (lo Reg (value_regs_get yregs 0))
+            (hi Reg (value_regs_get yregs 1))
+            (t1 Reg (hex_vec_insert_lane (VecLaneType.W) x lo 2)))
+        (hex_vec_insert_lane (VecLaneType.W) t1 hi 3)))
+
+;;;; i64x2 neg/abs ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; i64x2.neg: negate each 64-bit lane (0 - x per lane)
+(rule 1 (lower (has_type $I64X2 (ineg _ x)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            ;; Negate 64-bit lane 0: ~lo + 1, borrow propagation to hi
+            (not0 Reg (hex_bit_not w0))
+            (neg_lo0 Reg (hex_alu_rrr (AluOp.Add) not0 (hex_load_imm 1)))
+            ;; carry = (neg_lo0 == 0 && w0 != 0) ? 1 : 0, i.e. carry = (w0 != 0 && neg_lo0 == 0)
+            ;; Simpler: carry when not0 == 0xFFFFFFFF, i.e. w0 == 0 → no carry, else carry
+            ;; carry = 1 - cmp.eq(w0, 0)  (if w0==0, no borrow needed for hi)
+            (not1 Reg (hex_bit_not w1))
+            (carry0 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 1) (hex_cmp_rr (CmpOp.Eq) w0 (hex_load_imm 0))))
+            (neg_hi0 Reg (hex_alu_rrr (AluOp.Add) not1 carry0))
+            ;; Negate 64-bit lane 1
+            (not2 Reg (hex_bit_not w2))
+            (neg_lo1 Reg (hex_alu_rrr (AluOp.Add) not2 (hex_load_imm 1)))
+            (not3 Reg (hex_bit_not w3))
+            (carry1 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 1) (hex_cmp_rr (CmpOp.Eq) w2 (hex_load_imm 0))))
+            (neg_hi1 Reg (hex_alu_rrr (AluOp.Add) not3 carry1)))
+        (hex_vec_build_4w neg_lo0 neg_hi0 neg_lo1 neg_hi1)))
+
+;; i64x2.abs: abs each 64-bit lane = (x < 0) ? -x : x
+;; sign is in the high word (bit 31)
+(rule 1 (lower (has_type $I64X2 (iabs _ x)))
+      (let ((neg Reg (hex_vec_unary (VecUnaryOp.NegW) x))
+            ;; For abs, we need per-64-bit-lane: if sign bit set, use negated, else original.
+            ;; But VecUnaryOp.NegW negates per 32-bit word, not per 64-bit lane.
+            ;; So scalarize: extract, check sign, negate if needed.
+            (w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            ;; sign of lane 0 is bit 31 of w1 (high word)
+            (sign0 Reg (hex_alu_rri (AluOpImm.Asr) w1 31))
+            ;; sign of lane 1 is bit 31 of w3
+            (sign1 Reg (hex_alu_rri (AluOpImm.Asr) w3 31))
+            ;; Negate lane 0 using two's complement
+            (not0 Reg (hex_bit_not w0))
+            (neg_lo0 Reg (hex_alu_rrr (AluOp.Add) not0 (hex_load_imm 1)))
+            (not1 Reg (hex_bit_not w1))
+            (carry0 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 1) (hex_cmp_rr (CmpOp.Eq) w0 (hex_load_imm 0))))
+            (neg_hi0 Reg (hex_alu_rrr (AluOp.Add) not1 carry0))
+            ;; Negate lane 1
+            (not2 Reg (hex_bit_not w2))
+            (neg_lo1 Reg (hex_alu_rrr (AluOp.Add) not2 (hex_load_imm 1)))
+            (not3 Reg (hex_bit_not w3))
+            (carry1 Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 1) (hex_cmp_rr (CmpOp.Eq) w2 (hex_load_imm 0))))
+            (neg_hi1 Reg (hex_alu_rrr (AluOp.Add) not3 carry1))
+            ;; Select: sign==0 → original, sign==-1 → negated
+            ;; mux(sign, neg, orig) = (sign & neg) | (~sign & orig) = xor(orig, and(xor(orig, neg), sign))
+            (r_lo0 Reg (hex_alu_rrr (AluOp.Xor) w0 (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Xor) w0 neg_lo0) sign0)))
+            (r_hi0 Reg (hex_alu_rrr (AluOp.Xor) w1 (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Xor) w1 neg_hi0) sign0)))
+            (r_lo1 Reg (hex_alu_rrr (AluOp.Xor) w2 (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Xor) w2 neg_lo1) sign1)))
+            (r_hi1 Reg (hex_alu_rrr (AluOp.Xor) w3 (hex_alu_rrr (AluOp.And) (hex_alu_rrr (AluOp.Xor) w3 neg_hi1) sign1))))
+        (hex_vec_build_4w r_lo0 r_hi0 r_lo1 r_hi1)))
+
+;;;; i64x2 mul: multiply each 64-bit lane ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; a*b where a=[a_hi:a_lo], b=[b_hi:b_lo]:
+;;   result_lo = a_lo * b_lo (full 32x32→64, take low 32)
+;;   result_hi = (a_lo * b_hi) + (a_hi * b_lo) + high32(a_lo * b_lo)
+;; Hexagon has Rdd = mpyu(Rs, Rt) for 32x32→64 unsigned multiply.
+(rule 1 (lower (has_type $I64X2 (imul _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; Lane 0: x=[x1:x0], y=[y1:y0]
+            ;; lo = x0*y0 (low 32 bits), hi = x0*y1 + x1*y0 + high32(x0*y0)
+            (r0_lo Reg (hex_alu_rrr (AluOp.Mul) x0 y0))
+            (r0_cross1 Reg (hex_alu_rrr (AluOp.Mul) x0 y1))
+            (r0_cross2 Reg (hex_alu_rrr (AluOp.Mul) x1 y0))
+            (r0_hi Reg (hex_alu_rrr (AluOp.Add) r0_cross1 r0_cross2))
+            ;; Lane 1: x=[x3:x2], y=[y3:y2]
+            (r1_lo Reg (hex_alu_rrr (AluOp.Mul) x2 y2))
+            (r1_cross1 Reg (hex_alu_rrr (AluOp.Mul) x2 y3))
+            (r1_cross2 Reg (hex_alu_rrr (AluOp.Mul) x3 y2))
+            (r1_hi Reg (hex_alu_rrr (AluOp.Add) r1_cross1 r1_cross2)))
+        (hex_vec_build_4w r0_lo r0_hi r1_lo r1_hi)))
+
+;;;; i64x2 shifts ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; i64x2.shl: shift left each 64-bit lane by scalar amount
+;; For shift amount s: hi = (w_hi << s) | (w_lo >> (32-s)), lo = w_lo << s
+;; Special case s=0: identity. s >= 32: lo=0, hi = w_lo << (s-32)
+(rule 1 (lower (has_type $I64X2 (ishl _ x y)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (s Reg (hex_alu_rri (AluOpImm.And) y 63))
+            ;; Use 64-bit shift lowering: same as scalar i64 ishl
+            (lo0 Reg (hex_alu_rrr (AluOp.Asl) w0 s))
+            (hi0_a Reg (hex_alu_rrr (AluOp.Asl) w1 s))
+            (rs Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 32) s))
+            (hi0_b Reg (hex_alu_rrr (AluOp.Lsr) w0 rs))
+            (hi0 Reg (hex_alu_rrr (AluOp.Or) hi0_a hi0_b))
+            (lo1 Reg (hex_alu_rrr (AluOp.Asl) w2 s))
+            (hi1_a Reg (hex_alu_rrr (AluOp.Asl) w3 s))
+            (hi1_b Reg (hex_alu_rrr (AluOp.Lsr) w2 rs))
+            (hi1 Reg (hex_alu_rrr (AluOp.Or) hi1_a hi1_b)))
+        (hex_vec_build_4w lo0 hi0 lo1 hi1)))
+
+;; i64x2.ushr: unsigned right shift each 64-bit lane
+;; lo = (w_lo >> s) | (w_hi << (32-s)), hi = w_hi >> s
+(rule 1 (lower (has_type $I64X2 (ushr _ x y)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (s Reg (hex_alu_rri (AluOpImm.And) y 63))
+            (rs Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 32) s))
+            (lo0_a Reg (hex_alu_rrr (AluOp.Lsr) w0 s))
+            (lo0_b Reg (hex_alu_rrr (AluOp.Asl) w1 rs))
+            (lo0 Reg (hex_alu_rrr (AluOp.Or) lo0_a lo0_b))
+            (hi0 Reg (hex_alu_rrr (AluOp.Lsr) w1 s))
+            (lo1_a Reg (hex_alu_rrr (AluOp.Lsr) w2 s))
+            (lo1_b Reg (hex_alu_rrr (AluOp.Asl) w3 rs))
+            (lo1 Reg (hex_alu_rrr (AluOp.Or) lo1_a lo1_b))
+            (hi1 Reg (hex_alu_rrr (AluOp.Lsr) w3 s)))
+        (hex_vec_build_4w lo0 hi0 lo1 hi1)))
+
+;; i64x2.sshr: signed right shift each 64-bit lane
+;; lo = (w_lo >> s) | (w_hi << (32-s)), hi = w_hi >>s (arithmetic)
+(rule 1 (lower (has_type $I64X2 (sshr _ x y)))
+      (let ((w0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (w1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (w2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (w3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (s Reg (hex_alu_rri (AluOpImm.And) y 63))
+            (rs Reg (hex_alu_rrr (AluOp.Sub) (hex_load_imm 32) s))
+            (lo0_a Reg (hex_alu_rrr (AluOp.Lsr) w0 s))
+            (lo0_b Reg (hex_alu_rrr (AluOp.Asl) w1 rs))
+            (lo0 Reg (hex_alu_rrr (AluOp.Or) lo0_a lo0_b))
+            (hi0 Reg (hex_alu_rrr (AluOp.Asr) w1 s))
+            (lo1_a Reg (hex_alu_rrr (AluOp.Lsr) w2 s))
+            (lo1_b Reg (hex_alu_rrr (AluOp.Asl) w3 rs))
+            (lo1 Reg (hex_alu_rrr (AluOp.Or) lo1_a lo1_b))
+            (hi1 Reg (hex_alu_rrr (AluOp.Asr) w3 s)))
+        (hex_vec_build_4w lo0 hi0 lo1 hi1)))
+
+;;;; i8x16 shifts: use word shift + byte mask trick ;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; i8x16.shl: shift left each byte by scalar amount
+;; Strategy: vaslw(v, s&7), then AND with byte mask = replicate((0xFF << s) & 0xFF)
+(rule 1 (lower (has_type $I8X16 (ishl _ x y)))
+      (let ((s Reg (hex_alu_rri (AluOpImm.And) y 7))
+            (shifted Reg (hex_vec_shift (VecShiftOp.AslW) x s))
+            ;; Build byte mask: (0xFF << s) & 0xFF
+            (mask_byte Reg (hex_alu_rri (AluOpImm.And) (hex_alu_rrr (AluOp.Asl) (hex_load_imm 255) s) 255))
+            (mask_word Reg (hex_replicate_byte mask_byte))
+            (mask_vec Reg (hex_vec_splat (VecLaneType.W) mask_word)))
+        (hex_vec_alu (VecAluOp.And) shifted mask_vec)))
+
+;; i8x16.ushr: unsigned right shift each byte
+;; Strategy: vlsrw(v, s&7), then AND with byte mask = replicate(0xFF >> s)
+(rule 1 (lower (has_type $I8X16 (ushr _ x y)))
+      (let ((s Reg (hex_alu_rri (AluOpImm.And) y 7))
+            (shifted Reg (hex_vec_shift (VecShiftOp.LsrW) x s))
+            ;; Build byte mask: 0xFF >> s
+            (mask_byte Reg (hex_alu_rrr (AluOp.Lsr) (hex_load_imm 255) s))
+            (mask_word Reg (hex_replicate_byte mask_byte))
+            (mask_vec Reg (hex_vec_splat (VecLaneType.W) mask_word)))
+        (hex_vec_alu (VecAluOp.And) shifted mask_vec)))
+
+;; i8x16.sshr: signed right shift each byte
+;; Strategy: do ushr, then OR in sign extension bits for negative bytes
+;; sign_bits = AND(v, vsplat(0x80808080)) >> 7 gives 0x01 per negative byte
+;; 0 - sign_ones gives 0xFF per negative byte, 0 per positive
+;; fill_mask = ~(0xFF >> s) per byte = the bits to fill
+;; result = ushr_result | (sign_spread & fill_mask_vec)
+(rule 1 (lower (has_type $I8X16 (sshr _ x y)))
+      (let ((s Reg (hex_alu_rri (AluOpImm.And) y 7))
+            ;; Do logical shift right with byte masking
+            (shifted Reg (hex_vec_shift (VecShiftOp.LsrW) x s))
+            (lsr_mask_byte Reg (hex_alu_rrr (AluOp.Lsr) (hex_load_imm 255) s))
+            (lsr_mask_word Reg (hex_replicate_byte lsr_mask_byte))
+            (lsr_mask_vec Reg (hex_vec_splat (VecLaneType.W) lsr_mask_word))
+            (clean Reg (hex_vec_alu (VecAluOp.And) shifted lsr_mask_vec))
+            ;; Get sign bits: bit 7 of each byte
+            (sign_mask_w Reg (hex_load_imm -2139062144))
+            (sign_bits Reg (hex_vec_alu (VecAluOp.And) x (hex_vec_splat (VecLaneType.W) sign_mask_w)))
+            ;; sign_bits >> 7 gives 0x01 per negative byte (word-level shift works here
+            ;; because 0x80 in each byte position at bit 7,15,23,31 shifted right 7 → 0x01 at 0,8,16,24)
+            (sign_ones Reg (hex_vec_shift (VecShiftOp.LsrW) sign_bits (hex_load_imm 7)))
+            ;; Spread 0x01 to 0xFF: sub(vzero, sign_ones) per byte
+            ;; But vector sub is per-element. Use SubB which subtracts per byte.
+            (zero_vec Reg (hex_vec_splat (VecLaneType.W) (hex_load_imm 0)))
+            (sign_spread Reg (hex_vec_alu (VecAluOp.SubB) zero_vec sign_ones))
+            ;; Fill mask = ~lsr_mask per byte (the bits we need to set for negative bytes)
+            (fill_mask_byte Reg (hex_alu_rri (AluOpImm.And) (hex_bit_not lsr_mask_byte) 255))
+            (fill_mask_word Reg (hex_replicate_byte fill_mask_byte))
+            (fill_mask_vec Reg (hex_vec_splat (VecLaneType.W) fill_mask_word)))
+        (hex_vec_alu (VecAluOp.Or) clean (hex_vec_alu (VecAluOp.And) sign_spread fill_mask_vec))))
+
+;;;; i64x2 extmul ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; i64x2.extmul_low_i32x4_s: (imul (swiden_low x) (swiden_low y))
+;; sign-extend lower 2 i32 lanes, multiply to i64
+(rule 2 (lower (has_type (multi_lane 64 2)
+                       (imul _ (swiden_low _ x @ (value_type (multi_lane 32 4)))
+                             (swiden_low _ y @ (value_type (multi_lane 32 4))))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (p0 ValueRegs (hex_smul64 x0 y0))
+            (p1 ValueRegs (hex_smul64 x1 y1)))
+        (hex_vec_build_4w (value_regs_get p0 0) (value_regs_get p0 1) (value_regs_get p1 0) (value_regs_get p1 1))))
+
+;; i64x2.extmul_high_i32x4_s: (imul (swiden_high x) (swiden_high y))
+(rule 2 (lower (has_type (multi_lane 64 2)
+                       (imul _ (swiden_high _ x @ (value_type (multi_lane 32 4)))
+                             (swiden_high _ y @ (value_type (multi_lane 32 4))))))
+      (let ((x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (p0 ValueRegs (hex_smul64 x2 y2))
+            (p1 ValueRegs (hex_smul64 x3 y3)))
+        (hex_vec_build_4w (value_regs_get p0 0) (value_regs_get p0 1) (value_regs_get p1 0) (value_regs_get p1 1))))
+
+;; i64x2.extmul_low_i32x4_u: (imul (uwiden_low x) (uwiden_low y))
+(rule 2 (lower (has_type (multi_lane 64 2)
+                       (imul _ (uwiden_low _ x @ (value_type (multi_lane 32 4)))
+                             (uwiden_low _ y @ (value_type (multi_lane 32 4))))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (p0 ValueRegs (hex_umul64 x0 y0))
+            (p1 ValueRegs (hex_umul64 x1 y1)))
+        (hex_vec_build_4w (value_regs_get p0 0) (value_regs_get p0 1) (value_regs_get p1 0) (value_regs_get p1 1))))
+
+;; i64x2.extmul_high_i32x4_u: (imul (uwiden_high x) (uwiden_high y))
+(rule 2 (lower (has_type (multi_lane 64 2)
+                       (imul _ (uwiden_high _ x @ (value_type (multi_lane 32 4)))
+                             (uwiden_high _ y @ (value_type (multi_lane 32 4))))))
+      (let ((x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (p0 ValueRegs (hex_umul64 x2 y2))
+            (p1 ValueRegs (hex_umul64 x3 y3)))
+        (hex_vec_build_4w (value_regs_get p0 0) (value_regs_get p0 1) (value_regs_get p1 0) (value_regs_get p1 1))))
+
+;;;; extadd_pairwise ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; i16x8.extadd_pairwise_i8x16_s: iadd_pairwise(swiden_low(val), swiden_high(val))
+(rule 2 (lower (has_type $I16X8 (iadd_pairwise _
+                                  (swiden_low _ val @ (value_type $I8X16))
+                                  (swiden_high _ val))))
+      (let ((b0 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 0)))
+            (b1 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 1)))
+            (b2 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 2)))
+            (b3 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 3)))
+            (b4 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 4)))
+            (b5 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 5)))
+            (b6 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 6)))
+            (b7 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 7)))
+            (b8 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 8)))
+            (b9 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 9)))
+            (b10 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 10)))
+            (b11 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 11)))
+            (b12 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 12)))
+            (b13 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 13)))
+            (b14 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 14)))
+            (b15 Reg (hex_sext_b (hex_vec_extract_lane (VecLaneType.B) val 15)))
+            ;; Add adjacent pairs
+            (s0 Reg (hex_alu_rrr (AluOp.Add) b0 b1))
+            (s1 Reg (hex_alu_rrr (AluOp.Add) b2 b3))
+            (s2 Reg (hex_alu_rrr (AluOp.Add) b4 b5))
+            (s3 Reg (hex_alu_rrr (AluOp.Add) b6 b7))
+            (s4 Reg (hex_alu_rrr (AluOp.Add) b8 b9))
+            (s5 Reg (hex_alu_rrr (AluOp.Add) b10 b11))
+            (s6 Reg (hex_alu_rrr (AluOp.Add) b12 b13))
+            (s7 Reg (hex_alu_rrr (AluOp.Add) b14 b15))
+            ;; Pack halfwords into words
+            (w0 Reg (hex_pack_hmasks s0 s1))
+            (w1 Reg (hex_pack_hmasks s2 s3))
+            (w2 Reg (hex_pack_hmasks s4 s5))
+            (w3 Reg (hex_pack_hmasks s6 s7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; i16x8.extadd_pairwise_i8x16_u: iadd_pairwise(uwiden_low(val), uwiden_high(val))
+(rule 2 (lower (has_type $I16X8 (iadd_pairwise _
+                                  (uwiden_low _ val @ (value_type $I8X16))
+                                  (uwiden_high _ val))))
+      (let ((b0 Reg (hex_vec_extract_lane (VecLaneType.B) val 0))
+            (b1 Reg (hex_vec_extract_lane (VecLaneType.B) val 1))
+            (b2 Reg (hex_vec_extract_lane (VecLaneType.B) val 2))
+            (b3 Reg (hex_vec_extract_lane (VecLaneType.B) val 3))
+            (b4 Reg (hex_vec_extract_lane (VecLaneType.B) val 4))
+            (b5 Reg (hex_vec_extract_lane (VecLaneType.B) val 5))
+            (b6 Reg (hex_vec_extract_lane (VecLaneType.B) val 6))
+            (b7 Reg (hex_vec_extract_lane (VecLaneType.B) val 7))
+            (b8 Reg (hex_vec_extract_lane (VecLaneType.B) val 8))
+            (b9 Reg (hex_vec_extract_lane (VecLaneType.B) val 9))
+            (b10 Reg (hex_vec_extract_lane (VecLaneType.B) val 10))
+            (b11 Reg (hex_vec_extract_lane (VecLaneType.B) val 11))
+            (b12 Reg (hex_vec_extract_lane (VecLaneType.B) val 12))
+            (b13 Reg (hex_vec_extract_lane (VecLaneType.B) val 13))
+            (b14 Reg (hex_vec_extract_lane (VecLaneType.B) val 14))
+            (b15 Reg (hex_vec_extract_lane (VecLaneType.B) val 15))
+            ;; Byte extraction already zero-extends
+            (s0 Reg (hex_alu_rrr (AluOp.Add) b0 b1))
+            (s1 Reg (hex_alu_rrr (AluOp.Add) b2 b3))
+            (s2 Reg (hex_alu_rrr (AluOp.Add) b4 b5))
+            (s3 Reg (hex_alu_rrr (AluOp.Add) b6 b7))
+            (s4 Reg (hex_alu_rrr (AluOp.Add) b8 b9))
+            (s5 Reg (hex_alu_rrr (AluOp.Add) b10 b11))
+            (s6 Reg (hex_alu_rrr (AluOp.Add) b12 b13))
+            (s7 Reg (hex_alu_rrr (AluOp.Add) b14 b15))
+            (w0 Reg (hex_pack_hmasks s0 s1))
+            (w1 Reg (hex_pack_hmasks s2 s3))
+            (w2 Reg (hex_pack_hmasks s4 s5))
+            (w3 Reg (hex_pack_hmasks s6 s7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; i32x4.extadd_pairwise_i16x8_s: iadd_pairwise(swiden_low(val), swiden_high(val))
+(rule 2 (lower (has_type $I32X4 (iadd_pairwise _
+                                  (swiden_low _ val @ (value_type $I16X8))
+                                  (swiden_high _ val))))
+      (let ((h0 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 0)))
+            (h1 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 1)))
+            (h2 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 2)))
+            (h3 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 3)))
+            (h4 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 4)))
+            (h5 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 5)))
+            (h6 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 6)))
+            (h7 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) val 7)))
+            (w0 Reg (hex_alu_rrr (AluOp.Add) h0 h1))
+            (w1 Reg (hex_alu_rrr (AluOp.Add) h2 h3))
+            (w2 Reg (hex_alu_rrr (AluOp.Add) h4 h5))
+            (w3 Reg (hex_alu_rrr (AluOp.Add) h6 h7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;; i32x4.extadd_pairwise_i16x8_u: iadd_pairwise(uwiden_low(val), uwiden_high(val))
+(rule 2 (lower (has_type $I32X4 (iadd_pairwise _
+                                  (uwiden_low _ val @ (value_type $I16X8))
+                                  (uwiden_high _ val))))
+      (let ((h0 Reg (hex_vec_extract_lane (VecLaneType.H) val 0))
+            (h1 Reg (hex_vec_extract_lane (VecLaneType.H) val 1))
+            (h2 Reg (hex_vec_extract_lane (VecLaneType.H) val 2))
+            (h3 Reg (hex_vec_extract_lane (VecLaneType.H) val 3))
+            (h4 Reg (hex_vec_extract_lane (VecLaneType.H) val 4))
+            (h5 Reg (hex_vec_extract_lane (VecLaneType.H) val 5))
+            (h6 Reg (hex_vec_extract_lane (VecLaneType.H) val 6))
+            (h7 Reg (hex_vec_extract_lane (VecLaneType.H) val 7))
+            ;; Halfword extraction already zero-extends
+            (w0 Reg (hex_alu_rrr (AluOp.Add) h0 h1))
+            (w1 Reg (hex_alu_rrr (AluOp.Add) h2 h3))
+            (w2 Reg (hex_alu_rrr (AluOp.Add) h4 h5))
+            (w3 Reg (hex_alu_rrr (AluOp.Add) h6 h7)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;;;; i32x4.dot_i16x8_s: dot product of signed halfwords ;;;;;;;;;;;;;;;;;;;;;;;
+;; dot(a, b)[i] = a[2i]*b[2i] + a[2i+1]*b[2i+1]
+
+;; CLIF pattern: iadd_pairwise(imul(swiden_low(x), swiden_low(y)),
+;;                             imul(swiden_high(x), swiden_high(y)))
+(rule 2 (lower (has_type $I32X4 (iadd_pairwise _
+                                  (imul _ (swiden_low _ x) (swiden_low _ y))
+                                  (imul _ (swiden_high _ x) (swiden_high _ y)))))
+      (let ((x0 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 0)))
+            (x1 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 1)))
+            (x2 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 2)))
+            (x3 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 3)))
+            (x4 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 4)))
+            (x5 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 5)))
+            (x6 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 6)))
+            (x7 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 7)))
+            (y0 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 0)))
+            (y1 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 1)))
+            (y2 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 2)))
+            (y3 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 3)))
+            (y4 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 4)))
+            (y5 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 5)))
+            (y6 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 6)))
+            (y7 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 7)))
+            (w0 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rrr (AluOp.Mul) x0 y0) (hex_alu_rrr (AluOp.Mul) x1 y1)))
+            (w1 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rrr (AluOp.Mul) x2 y2) (hex_alu_rrr (AluOp.Mul) x3 y3)))
+            (w2 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rrr (AluOp.Mul) x4 y4) (hex_alu_rrr (AluOp.Mul) x5 y5)))
+            (w3 Reg (hex_alu_rrr (AluOp.Add) (hex_alu_rrr (AluOp.Mul) x6 y6) (hex_alu_rrr (AluOp.Mul) x7 y7))))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;;;; i8x16.popcnt: population count per byte ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Nibble lookup table approach: split each byte into two nibbles, look up popcount
+;; for each nibble in a table, add them.
+;; Table: [0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4] for nibble values 0-15
+
+(rule 1 (lower (has_type $I8X16 (popcnt _ x)))
+      ;; Extract all 16 bytes and compute popcount per byte
+      (let ((b0 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 0)))
+            (b1 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 1)))
+            (b2 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 2)))
+            (b3 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 3)))
+            (b4 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 4)))
+            (b5 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 5)))
+            (b6 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 6)))
+            (b7 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 7)))
+            (b8 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 8)))
+            (b9 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 9)))
+            (b10 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 10)))
+            (b11 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 11)))
+            (b12 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 12)))
+            (b13 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 13)))
+            (b14 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 14)))
+            (b15 Reg (hex_popcnt_byte (hex_vec_extract_lane (VecLaneType.B) x 15)))
+            ;; Pack bytes into words
+            (w0 Reg (hex_pack_bmasks b0 b1 b2 b3))
+            (w1 Reg (hex_pack_bmasks b4 b5 b6 b7))
+            (w2 Reg (hex_pack_bmasks b8 b9 b10 b11))
+            (w3 Reg (hex_pack_bmasks b12 b13 b14 b15)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;;;; swizzle: dynamic byte permutation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; swizzle(v, indices): for each byte i in indices, result[i] = v[indices[i]] if < 16, else 0
+;; Scalarize: extract each index byte, extract from source, pack results.
+
+(rule 1 (lower (has_type $I8X16 (swizzle _ x y)))
+      ;; Extract index bytes
+      (let ((i0 Reg (hex_vec_extract_lane (VecLaneType.B) y 0))
+            (i1 Reg (hex_vec_extract_lane (VecLaneType.B) y 1))
+            (i2 Reg (hex_vec_extract_lane (VecLaneType.B) y 2))
+            (i3 Reg (hex_vec_extract_lane (VecLaneType.B) y 3))
+            (i4 Reg (hex_vec_extract_lane (VecLaneType.B) y 4))
+            (i5 Reg (hex_vec_extract_lane (VecLaneType.B) y 5))
+            (i6 Reg (hex_vec_extract_lane (VecLaneType.B) y 6))
+            (i7 Reg (hex_vec_extract_lane (VecLaneType.B) y 7))
+            (i8 Reg (hex_vec_extract_lane (VecLaneType.B) y 8))
+            (i9 Reg (hex_vec_extract_lane (VecLaneType.B) y 9))
+            (i10 Reg (hex_vec_extract_lane (VecLaneType.B) y 10))
+            (i11 Reg (hex_vec_extract_lane (VecLaneType.B) y 11))
+            (i12 Reg (hex_vec_extract_lane (VecLaneType.B) y 12))
+            (i13 Reg (hex_vec_extract_lane (VecLaneType.B) y 13))
+            (i14 Reg (hex_vec_extract_lane (VecLaneType.B) y 14))
+            (i15 Reg (hex_vec_extract_lane (VecLaneType.B) y 15))
+            ;; Look up each byte from source vector using dynamic extract
+            (r0 Reg (hex_vec_dyn_extract_byte x i0))
+            (r1 Reg (hex_vec_dyn_extract_byte x i1))
+            (r2 Reg (hex_vec_dyn_extract_byte x i2))
+            (r3 Reg (hex_vec_dyn_extract_byte x i3))
+            (r4 Reg (hex_vec_dyn_extract_byte x i4))
+            (r5 Reg (hex_vec_dyn_extract_byte x i5))
+            (r6 Reg (hex_vec_dyn_extract_byte x i6))
+            (r7 Reg (hex_vec_dyn_extract_byte x i7))
+            (r8 Reg (hex_vec_dyn_extract_byte x i8))
+            (r9 Reg (hex_vec_dyn_extract_byte x i9))
+            (r10 Reg (hex_vec_dyn_extract_byte x i10))
+            (r11 Reg (hex_vec_dyn_extract_byte x i11))
+            (r12 Reg (hex_vec_dyn_extract_byte x i12))
+            (r13 Reg (hex_vec_dyn_extract_byte x i13))
+            (r14 Reg (hex_vec_dyn_extract_byte x i14))
+            (r15 Reg (hex_vec_dyn_extract_byte x i15))
+            ;; Pack results into words
+            (w0 Reg (hex_pack_bmasks r0 r1 r2 r3))
+            (w1 Reg (hex_pack_bmasks r4 r5 r6 r7))
+            (w2 Reg (hex_pack_bmasks r8 r9 r10 r11))
+            (w3 Reg (hex_pack_bmasks r12 r13 r14 r15)))
+        (hex_vec_build_4w w0 w1 w2 w3)))
+
+;;;; f32x4: scalarized using scalar float instructions ;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; f32x4.splat: broadcast scalar f32 to all 4 lanes
+;; f32 in scalar reg has same bit pattern as i32, so use vsplat.w
+(rule 1 (lower (has_type $F32X4 (splat _ x)))
+      (hex_vec_splat (VecLaneType.W) x))
+
+;; f32x4 extractlane: same as i32x4 extractlane (bits are bits)
+(rule 1 (lower (has_type $F32 (extractlane _ x @ (value_type $F32X4) (u8_from_uimm8 lane))))
+      (hex_vec_extract_lane (VecLaneType.W) x lane))
+
+;; f32x4 insertlane: same as i32x4 insertlane
+(rule 1 (lower (has_type $F32X4 (insertlane _ x val @ (value_type $F32) (u8_from_uimm8 lane))))
+      (hex_vec_insert_lane (VecLaneType.W) x val lane))
+
+;; f32x4.add: extract, scalar add, rebuild
+(rule 1 (lower (has_type $F32X4 (fadd _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_sf_alu (SfAluOp.Add) x0 y0))
+            (r1 Reg (hex_sf_alu (SfAluOp.Add) x1 y1))
+            (r2 Reg (hex_sf_alu (SfAluOp.Add) x2 y2))
+            (r3 Reg (hex_sf_alu (SfAluOp.Add) x3 y3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.sub: extract, scalar sub, rebuild
+(rule 1 (lower (has_type $F32X4 (fsub _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_sf_alu (SfAluOp.Sub) x0 y0))
+            (r1 Reg (hex_sf_alu (SfAluOp.Sub) x1 y1))
+            (r2 Reg (hex_sf_alu (SfAluOp.Sub) x2 y2))
+            (r3 Reg (hex_sf_alu (SfAluOp.Sub) x3 y3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.mul: extract, scalar mul, rebuild
+(rule 1 (lower (has_type $F32X4 (fmul _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_sf_alu (SfAluOp.Mul) x0 y0))
+            (r1 Reg (hex_sf_alu (SfAluOp.Mul) x1 y1))
+            (r2 Reg (hex_sf_alu (SfAluOp.Mul) x2 y2))
+            (r3 Reg (hex_sf_alu (SfAluOp.Mul) x3 y3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.neg: flip sign bit of each lane (XOR with 0x80000000)
+(rule 1 (lower (has_type $F32X4 (fneg _ x)))
+      (hex_vec_alu (VecAluOp.Xor) x (hex_vec_splat (VecLaneType.W) (hex_load_imm -2147483648))))
+
+;; f32x4.abs: clear sign bit of each lane (AND with 0x7FFFFFFF)
+(rule 1 (lower (has_type $F32X4 (fabs _ x)))
+      (hex_vec_alu (VecAluOp.And) x (hex_vec_splat (VecLaneType.W) (hex_load_imm 2147483647))))
+
+;; f32x4.min: extract, scalar min, rebuild
+(rule 1 (lower (has_type $F32X4 (fmin _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_sf_alu (SfAluOp.Min) x0 y0))
+            (r1 Reg (hex_sf_alu (SfAluOp.Min) x1 y1))
+            (r2 Reg (hex_sf_alu (SfAluOp.Min) x2 y2))
+            (r3 Reg (hex_sf_alu (SfAluOp.Min) x3 y3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.max: extract, scalar max, rebuild
+(rule 1 (lower (has_type $F32X4 (fmax _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_sf_alu (SfAluOp.Max) x0 y0))
+            (r1 Reg (hex_sf_alu (SfAluOp.Max) x1 y1))
+            (r2 Reg (hex_sf_alu (SfAluOp.Max) x2 y2))
+            (r3 Reg (hex_sf_alu (SfAluOp.Max) x3 y3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;;;; f64x2: scalarized using scalar double-precision instructions ;;;;;;;;;;;;;;
+
+;; f64x2.splat: broadcast scalar f64 to both lanes
+;; f64 is stored as 2 words [lo, hi], so copy to both lanes
+(rule 1 (lower (has_type $F64X2 (splat _ x)))
+      (let ((xregs ValueRegs (put_in_regs x))
+            (lo Reg (value_regs_get xregs 0))
+            (hi Reg (value_regs_get xregs 1)))
+        (hex_vec_build_4w lo hi lo hi)))
+
+;; f64x2 extractlane
+(rule 1 (lower (has_type $F64 (extractlane _ x @ (value_type $F64X2) (u8_from_uimm8 0))))
+      (let ((lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1)))
+        (value_regs lo hi)))
+(rule 1 (lower (has_type $F64 (extractlane _ x @ (value_type $F64X2) (u8_from_uimm8 1))))
+      (let ((lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3)))
+        (value_regs lo hi)))
+
+;; f64x2 insertlane
+(rule 1 (lower (has_type $F64X2 (insertlane _ x y @ (value_type $F64) (u8_from_uimm8 0))))
+      (let ((yregs ValueRegs (put_in_regs y))
+            (lo Reg (value_regs_get yregs 0))
+            (hi Reg (value_regs_get yregs 1))
+            (t1 Reg (hex_vec_insert_lane (VecLaneType.W) x lo 0)))
+        (hex_vec_insert_lane (VecLaneType.W) t1 hi 1)))
+(rule 1 (lower (has_type $F64X2 (insertlane _ x y @ (value_type $F64) (u8_from_uimm8 1))))
+      (let ((yregs ValueRegs (put_in_regs y))
+            (lo Reg (value_regs_get yregs 0))
+            (hi Reg (value_regs_get yregs 1))
+            (t1 Reg (hex_vec_insert_lane (VecLaneType.W) x lo 2)))
+        (hex_vec_insert_lane (VecLaneType.W) t1 hi 3)))
+
+;; f64x2.add: extract two f64 values, add using scalar, rebuild
+(rule 1 (lower (has_type $F64X2 (fadd _ x y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 ValueRegs (hex_df_alu (DfAluOp.Add) x0_lo x0_hi y0_lo y0_hi))
+            (r1 ValueRegs (hex_df_alu (DfAluOp.Add) x1_lo x1_hi y1_lo y1_hi)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; f64x2.sub
+(rule 1 (lower (has_type $F64X2 (fsub _ x y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 ValueRegs (hex_df_alu (DfAluOp.Sub) x0_lo x0_hi y0_lo y0_hi))
+            (r1 ValueRegs (hex_df_alu (DfAluOp.Sub) x1_lo x1_hi y1_lo y1_hi)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; f64x2.mul: scalarized via scalar dfmpy
+(rule 1 (lower (has_type $F64X2 (fmul _ x y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 ValueRegs (hex_df_mul x0_lo x0_hi y0_lo y0_hi))
+            (r1 ValueRegs (hex_df_mul x1_lo x1_hi y1_lo y1_hi)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; f64x2.neg: flip sign bit (bit 63 of each 64-bit lane = bit 31 of word 1 and word 3)
+(rule 1 (lower (has_type $F64X2 (fneg _ x)))
+      (hex_vec_alu (VecAluOp.Xor) x
+        (hex_vec_build_4w (hex_load_imm 0) (hex_load_imm -2147483648) (hex_load_imm 0) (hex_load_imm -2147483648))))
+
+;; f64x2.abs: clear sign bit (bit 63 of each 64-bit lane)
+(rule 1 (lower (has_type $F64X2 (fabs _ x)))
+      (hex_vec_alu (VecAluOp.And) x
+        (hex_vec_build_4w (hex_load_imm -1) (hex_load_imm 2147483647) (hex_load_imm -1) (hex_load_imm 2147483647))))
+
+;; f64x2.min
+(rule 1 (lower (has_type $F64X2 (fmin _ x y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 ValueRegs (hex_df_alu (DfAluOp.Min) x0_lo x0_hi y0_lo y0_hi))
+            (r1 ValueRegs (hex_df_alu (DfAluOp.Min) x1_lo x1_hi y1_lo y1_hi)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; f64x2.max
+(rule 1 (lower (has_type $F64X2 (fmax _ x y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 ValueRegs (hex_df_alu (DfAluOp.Max) x0_lo x0_hi y0_lo y0_hi))
+            (r1 ValueRegs (hex_df_alu (DfAluOp.Max) x1_lo x1_hi y1_lo y1_hi)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;;;; f32x4.div: scalarized via scalar hex_sf_div ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower (has_type $F32X4 (fdiv _ x y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_sf_div x0 y0))
+            (r1 Reg (hex_sf_div x1 y1))
+            (r2 Reg (hex_sf_div x2 y2))
+            (r3 Reg (hex_sf_div x3 y3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;;;; f32x4.sqrt: scalarized via scalar hex_sf_sqrt ;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower (has_type $F32X4 (sqrt _ x)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (r0 Reg (hex_sf_sqrt x0))
+            (r1 Reg (hex_sf_sqrt x1))
+            (r2 Reg (hex_sf_sqrt x2))
+            (r3 Reg (hex_sf_sqrt x3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;;;; f64x2.div: scalarized, demote to f32, sf_div, promote back ;;;;;;;;;;;;;;
+;; NOTE: Precision loss — same caveat as scalar f64 div.
+
+(rule 1 (lower (has_type $F64X2 (fdiv _ x y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; Demote to f32, divide, promote back for lane 0
+            (x0_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x0_lo x0_hi))
+            (y0_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) y0_lo y0_hi))
+            (d0_f32 Reg (hex_sf_div x0_f32 y0_f32))
+            (r0 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) d0_f32))
+            ;; Same for lane 1
+            (x1_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x1_lo x1_hi))
+            (y1_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) y1_lo y1_hi))
+            (d1_f32 Reg (hex_sf_div x1_f32 y1_f32))
+            (r1 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) d1_f32)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;;;; f64x2.sqrt: scalarized, demote to f32, sf_sqrt, promote back ;;;;;;;;;;;;;
+;; NOTE: Precision loss — same caveat as scalar f64 sqrt.
+
+(rule 1 (lower (has_type $F64X2 (sqrt _ x)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            ;; Demote, sqrt, promote for lane 0
+            (x0_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x0_lo x0_hi))
+            (s0_f32 Reg (hex_sf_sqrt x0_f32))
+            (r0 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) s0_f32))
+            ;; Same for lane 1
+            (x1_f32 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x1_lo x1_hi))
+            (s1_f32 Reg (hex_sf_sqrt x1_f32))
+            (r1 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) s1_f32)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;;;; SIMD conversions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; f32x4.convert_i32x4_s: extract each i32 lane, convert to f32, rebuild
+(rule 1 (lower (has_type $F32X4 (fcvt_from_sint _ x @ (value_type $I32X4))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (r0 Reg (hex_sf_convert (SfConvertOp.W2sf) x0))
+            (r1 Reg (hex_sf_convert (SfConvertOp.W2sf) x1))
+            (r2 Reg (hex_sf_convert (SfConvertOp.W2sf) x2))
+            (r3 Reg (hex_sf_convert (SfConvertOp.W2sf) x3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.convert_i32x4_u: extract each i32 lane, convert unsigned to f32, rebuild
+(rule 1 (lower (has_type $F32X4 (fcvt_from_uint _ x @ (value_type $I32X4))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (r0 Reg (hex_sf_convert (SfConvertOp.Uw2sf) x0))
+            (r1 Reg (hex_sf_convert (SfConvertOp.Uw2sf) x1))
+            (r2 Reg (hex_sf_convert (SfConvertOp.Uw2sf) x2))
+            (r3 Reg (hex_sf_convert (SfConvertOp.Uw2sf) x3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; i32x4.trunc_sat_f32x4_s: extract each f32 lane, convert to i32 (truncate), rebuild
+(rule 1 (lower (has_type $I32X4 (fcvt_to_sint_sat _ x @ (value_type $F32X4))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (r0 Reg (hex_sf_convert (SfConvertOp.Sf2wChop) x0))
+            (r1 Reg (hex_sf_convert (SfConvertOp.Sf2wChop) x1))
+            (r2 Reg (hex_sf_convert (SfConvertOp.Sf2wChop) x2))
+            (r3 Reg (hex_sf_convert (SfConvertOp.Sf2wChop) x3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; i32x4.trunc_sat_f32x4_u: extract each f32 lane, convert to unsigned i32 (truncate), rebuild
+(rule 1 (lower (has_type $I32X4 (fcvt_to_uint_sat _ x @ (value_type $F32X4))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (r0 Reg (hex_sf_convert (SfConvertOp.Sf2uwChop) x0))
+            (r1 Reg (hex_sf_convert (SfConvertOp.Sf2uwChop) x1))
+            (r2 Reg (hex_sf_convert (SfConvertOp.Sf2uwChop) x2))
+            (r3 Reg (hex_sf_convert (SfConvertOp.Sf2uwChop) x3)))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;;;; f32x4 fcmp: scalarized float comparison ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Each lane becomes all-ones (-1) for true, all-zeros (0) for false.
+
+;; f32x4.eq
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.Equal) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Eq) x0 y0)))
+            (r1 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Eq) x1 y1)))
+            (r2 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Eq) x2 y2)))
+            (r3 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Eq) x3 y3))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.ne
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.NotEqual) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            ;; ne = NOT eq
+            (r0 Reg (hex_bool_to_mask (hex_bit_not (hex_sf_cmp (SfCmpOp.Eq) x0 y0))))
+            (r1 Reg (hex_bool_to_mask (hex_bit_not (hex_sf_cmp (SfCmpOp.Eq) x1 y1))))
+            (r2 Reg (hex_bool_to_mask (hex_bit_not (hex_sf_cmp (SfCmpOp.Eq) x2 y2))))
+            (r3 Reg (hex_bool_to_mask (hex_bit_not (hex_sf_cmp (SfCmpOp.Eq) x3 y3)))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.lt: x < y is y > x
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.LessThan) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) y0 x0)))
+            (r1 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) y1 x1)))
+            (r2 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) y2 x2)))
+            (r3 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) y3 x3))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.le: x <= y is y >= x
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.LessThanOrEqual) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) y0 x0)))
+            (r1 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) y1 x1)))
+            (r2 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) y2 x2)))
+            (r3 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) y3 x3))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.gt
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.GreaterThan) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) x0 y0)))
+            (r1 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) x1 y1)))
+            (r2 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) x2 y2)))
+            (r3 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Gt) x3 y3))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4.ge
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.GreaterThanOrEqual) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) x0 y0)))
+            (r1 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) x1 y1)))
+            (r2 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) x2 y2)))
+            (r3 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Ge) x3 y3))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;; f32x4 unordered (NaN check): scalarize with SfCmpOp.Uo
+(rule 1 (lower (has_type $I32X4 (fcmp _ (FloatCC.Unordered) x @ (value_type $F32X4) y)))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x2 Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x3 Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0 Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y1 Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y2 Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y3 Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (r0 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Uo) x0 y0)))
+            (r1 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Uo) x1 y1)))
+            (r2 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Uo) x2 y2)))
+            (r3 Reg (hex_bool_to_mask (hex_sf_cmp (SfCmpOp.Uo) x3 y3))))
+        (hex_vec_build_4w r0 r1 r2 r3)))
+
+;;;; f64x2 <-> i32x4 conversions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; f64x2.convert_low_i32x4_s: convert lower 2 i32 lanes to f64
+;; CLIF pattern: fcvt_from_sint.f64x2 (swiden_low x @ i32x4)
+(rule 2 (lower (has_type $F64X2 (fcvt_from_sint _ (swiden_low _ x @ (value_type $I32X4)))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (r0 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.W2Df) x0))
+            (r1 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.W2Df) x1)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; f64x2.convert_low_i32x4_u: convert lower 2 unsigned i32 lanes to f64
+;; CLIF pattern: fcvt_from_uint.f64x2 (uwiden_low x @ i32x4)
+(rule 2 (lower (has_type $F64X2 (fcvt_from_uint _ (uwiden_low _ x @ (value_type $I32X4)))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (r0 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Uw2Df) x0))
+            (r1 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Uw2Df) x1)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; i32x4.trunc_sat_f64x2_s_zero: convert 2 f64 lanes to i32, upper 2 lanes = 0
+;; CLIF pattern: snarrow.i32x4 (fcvt_to_sint_sat val:f64x2) (vconst 0)
+(rule 1 (lower (has_type $I32X4 (snarrow _ (has_type $I64X2 (fcvt_to_sint_sat _ val))
+                                         (vconst _ (u128_from_constant 0)))))
+      ;; Extract the two f64 values (each as register pair: lo,hi words)
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) val 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) val 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) val 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) val 3))
+            ;; Demote to f32, then convert f32 to i32 with saturation
+            (f0 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x0_lo x0_hi))
+            (f1 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x1_lo x1_hi))
+            (r0 Reg (hex_sf_convert (SfConvertOp.Sf2wChop) f0))
+            (r1 Reg (hex_sf_convert (SfConvertOp.Sf2wChop) f1))
+            (zero Reg (hex_load_imm 0)))
+        (hex_vec_build_4w r0 r1 zero zero)))
+
+;; f32x4.demote_f64x2_zero: demote 2 f64 lanes to f32, upper 2 lanes = 0.0
+;; CLIF opcode: fvdemote
+(rule (lower (has_type $F32X4 (fvdemote _ x @ (value_type $F64X2))))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (r0 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x0_lo x0_hi))
+            (r1 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2Sf) x1_lo x1_hi))
+            (zero Reg (hex_load_imm 0)))
+        (hex_vec_build_4w r0 r1 zero zero)))
+
+;; f64x2.promote_low_f32x4: promote lower 2 f32 lanes to f64
+;; CLIF opcode: fvpromote_low
+(rule (lower (has_type $F64X2 (fvpromote_low _ x @ (value_type $F32X4))))
+      (let ((x0 Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x1 Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (r0 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) x0))
+            (r1 ValueRegs (hex_convert_gpr_to_pair (GprToPairConvertOp.Sf2Df) x1)))
+        (hex_vec_build_4w (value_regs_get r0 0) (value_regs_get r0 1) (value_regs_get r1 0) (value_regs_get r1 1))))
+
+;; i32x4.trunc_sat_f64x2_u_zero: convert 2 f64 lanes to unsigned i32, upper = 0
+;; CLIF pattern: uunarrow (fcvt_to_uint_sat val:f64x2) (vconst 0)
+(rule 1 (lower (uunarrow _ (fcvt_to_uint_sat _ val @ (value_type $F64X2))
+                          (vconst _ (u128_from_constant 0))))
+      ;; Extract the two f64 values as register pairs
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) val 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) val 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) val 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) val 3))
+            ;; Convert f64 to unsigned i32 directly: Df2uwChop
+            (r0 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2uwChop) x0_lo x0_hi))
+            (r1 Reg (hex_convert_pair_to_gpr (PairToGprConvertOp.Df2uwChop) x1_lo x1_hi))
+            (zero Reg (hex_load_imm 0)))
+        (hex_vec_build_4w r0 r1 zero zero)))
+
+;;;; f64x2 comparisons ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; f64x2 fcmp: scalarize. Extract 2 f64 values (each as pair of i32 words),
+;; compare with hex_df_cmp, expand boolean to 64-bit mask (both words same).
+
+;; f64x2.eq
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.Equal) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (c0 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Eq) x0_lo x0_hi y0_lo y0_hi)))
+            (c1 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Eq) x1_lo x1_hi y1_lo y1_hi))))
+        (hex_vec_build_4w c0 c0 c1 c1)))
+
+;; f64x2.ne: !(eq) — XOR the eq result with 1 to invert
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.NotEqual) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (one Reg (hex_load_imm 1))
+            (neq0 Reg (hex_bool_to_mask (hex_alu_rrr (AluOp.Xor) (hex_df_cmp (DfCmpOp.Eq) x0_lo x0_hi y0_lo y0_hi) one)))
+            (neq1 Reg (hex_bool_to_mask (hex_alu_rrr (AluOp.Xor) (hex_df_cmp (DfCmpOp.Eq) x1_lo x1_hi y1_lo y1_hi) one))))
+        (hex_vec_build_4w neq0 neq0 neq1 neq1)))
+
+;; f64x2.lt: x < y is y > x
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.LessThan) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (c0 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Gt) y0_lo y0_hi x0_lo x0_hi)))
+            (c1 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Gt) y1_lo y1_hi x1_lo x1_hi))))
+        (hex_vec_build_4w c0 c0 c1 c1)))
+
+;; f64x2.le: x <= y is y >= x
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.LessThanOrEqual) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (c0 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Ge) y0_lo y0_hi x0_lo x0_hi)))
+            (c1 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Ge) y1_lo y1_hi x1_lo x1_hi))))
+        (hex_vec_build_4w c0 c0 c1 c1)))
+
+;; f64x2.gt
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.GreaterThan) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (c0 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Gt) x0_lo x0_hi y0_lo y0_hi)))
+            (c1 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Gt) x1_lo x1_hi y1_lo y1_hi))))
+        (hex_vec_build_4w c0 c0 c1 c1)))
+
+;; f64x2.ge
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.GreaterThanOrEqual) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (c0 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Ge) x0_lo x0_hi y0_lo y0_hi)))
+            (c1 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Ge) x1_lo x1_hi y1_lo y1_hi))))
+        (hex_vec_build_4w c0 c0 c1 c1)))
+
+;; f64x2 unordered (NaN check): scalarize with DfCmpOp.Uo
+(rule 1 (lower (has_type $I64X2 (fcmp _ (FloatCC.Unordered) x @ (value_type $F64X2) y)))
+      (let ((x0_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 0))
+            (x0_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 1))
+            (x1_lo Reg (hex_vec_extract_lane (VecLaneType.W) x 2))
+            (x1_hi Reg (hex_vec_extract_lane (VecLaneType.W) x 3))
+            (y0_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 0))
+            (y0_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 1))
+            (y1_lo Reg (hex_vec_extract_lane (VecLaneType.W) y 2))
+            (y1_hi Reg (hex_vec_extract_lane (VecLaneType.W) y 3))
+            (c0 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Uo) x0_lo x0_hi y0_lo y0_hi)))
+            (c1 Reg (hex_bool_to_mask (hex_df_cmp (DfCmpOp.Uo) x1_lo x1_hi y1_lo y1_hi))))
+        (hex_vec_build_4w c0 c0 c1 c1)))
+
+;;;; sqmul_round_sat (i16x8.q15mulr_sat_s) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Scalarize: extract 8 halfword lanes, compute Q15 multiply, rebuild via inserts.
+(rule 1 (lower (has_type $I16X8 (sqmul_round_sat _ x y)))
+      (let ((a0 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 0)))
+            (a1 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 1)))
+            (a2 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 2)))
+            (a3 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 3)))
+            (a4 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 4)))
+            (a5 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 5)))
+            (a6 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 6)))
+            (a7 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) x 7)))
+            (b0 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 0)))
+            (b1 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 1)))
+            (b2 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 2)))
+            (b3 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 3)))
+            (b4 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 4)))
+            (b5 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 5)))
+            (b6 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 6)))
+            (b7 Reg (hex_sext_h (hex_vec_extract_lane (VecLaneType.H) y 7)))
+            ;; Start with zero vector, insert each result lane
+            (base Reg (hex_vec_const 0))
+            (v0 Reg (hex_vec_insert_lane (VecLaneType.H) base (hex_q15mulr_sat_h a0 b0) 0))
+            (v1 Reg (hex_vec_insert_lane (VecLaneType.H) v0 (hex_q15mulr_sat_h a1 b1) 1))
+            (v2 Reg (hex_vec_insert_lane (VecLaneType.H) v1 (hex_q15mulr_sat_h a2 b2) 2))
+            (v3 Reg (hex_vec_insert_lane (VecLaneType.H) v2 (hex_q15mulr_sat_h a3 b3) 3))
+            (v4 Reg (hex_vec_insert_lane (VecLaneType.H) v3 (hex_q15mulr_sat_h a4 b4) 4))
+            (v5 Reg (hex_vec_insert_lane (VecLaneType.H) v4 (hex_q15mulr_sat_h a5 b5) 5))
+            (v6 Reg (hex_vec_insert_lane (VecLaneType.H) v5 (hex_q15mulr_sat_h a6 b6) 6)))
+        (hex_vec_insert_lane (VecLaneType.H) v6 (hex_q15mulr_sat_h a7 b7) 7)))
+

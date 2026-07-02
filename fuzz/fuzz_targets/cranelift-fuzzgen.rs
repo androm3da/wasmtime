@@ -322,7 +322,15 @@ fn build_interpreter(testcase: &TestCase) -> Interpreter<'_> {
                 (FloorF64, [DataValue::F64(a)]) => DataValue::F64(a.floor()),
                 (TruncF32, [DataValue::F32(a)]) => DataValue::F32(a.trunc()),
                 (TruncF64, [DataValue::F64(a)]) => DataValue::F64(a.trunc()),
-                _ => unreachable!(),
+                // Hexagon float arithmetic libcalls
+                (DivF32, [DataValue::F32(a), DataValue::F32(b)]) => DataValue::F32(a / b),
+                (SqrtF32, [DataValue::F32(a)]) => DataValue::F32(a.sqrt()),
+                (AddF64, [DataValue::F64(a), DataValue::F64(b)]) => DataValue::F64(a + b),
+                (SubF64, [DataValue::F64(a), DataValue::F64(b)]) => DataValue::F64(a - b),
+                (MulF64, [DataValue::F64(a), DataValue::F64(b)]) => DataValue::F64(a * b),
+                (DivF64, [DataValue::F64(a), DataValue::F64(b)]) => DataValue::F64(a / b),
+                (SqrtF64, [DataValue::F64(a)]) => DataValue::F64(a.sqrt()),
+                _ => unreachable!("Unsupported libcall: {:?}", libcall),
             }])
         });
 
