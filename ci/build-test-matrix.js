@@ -193,6 +193,17 @@ const FULL_MATRIX = [
     "qemu": "qemu-arm -L /usr/arm-linux-gnueabihf -E LD_LIBRARY_PATH=/usr/arm-linux-gnueabihf/lib",
     "qemu_target": "arm-linux-user",
   },
+  {
+    "os": ubuntu,
+    "target": "hexagon-unknown-linux-musl",
+    "rust": "wasmtime-ci-pinned-nightly",
+    "gcc": "/opt/clang+llvm-20.1.4-cross-hexagon-unknown-linux-musl/x86_64-linux-gnu/bin/hexagon-unknown-linux-musl-clang",
+    "qemu": "/opt/clang+llvm-20.1.4-cross-hexagon-unknown-linux-musl/x86_64-linux-gnu/bin/qemu-hexagon -L /opt/clang+llvm-20.1.4-cross-hexagon-unknown-linux-musl/x86_64-linux-gnu/hexagon-unknown-linux-musl",
+    "qemu_target": "hexagon-linux-user",
+    "name": "Test Linux hexagon",
+    "filter": "linux-hexagon",
+    "isa": "hexagon"
+  },
 ];
 
 /// Get the workspace's full list of member crates.
