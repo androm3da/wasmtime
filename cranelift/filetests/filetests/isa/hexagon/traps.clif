@@ -1,0 +1,52 @@
+test compile
+set unwind_info=false
+target hexagon
+
+function %trap() {
+block0:
+  trap user1
+}
+; check: block0:
+; nextln: Udf { trap_code: TrapCode(1) }
+
+function %trapnz_i32(i32) {
+block0(v0: i32):
+  trapnz v0, user1
+  return
+}
+; check: block0:
+; nextln: LoadImm { rd: Writable { reg: p2i }, imm: 0 }
+; nextln: TrapIf { rs: p0i, rt: p2i, cc: NotEqual, trap_code: TrapCode(1) }
+; nextln: jumpr r31
+
+function %trapz_i32(i32) {
+block0(v0: i32):
+  trapz v0, user1
+  return
+}
+; check: block0:
+; nextln: LoadImm { rd: Writable { reg: p2i }, imm: 0 }
+; nextln: TrapIf { rs: p0i, rt: p2i, cc: Equal, trap_code: TrapCode(1) }
+; nextln: jumpr r31
+
+function %trapnz_i64(i64) {
+block0(v0: i64):
+  trapnz v0, user1
+  return
+}
+; check: block0:
+; nextln: r3 = Or(r0, r1)
+; nextln: LoadImm { rd: Writable { reg: p5i }, imm: 0 }
+; nextln: TrapIf { rs: p3i, rt: p5i, cc: NotEqual, trap_code: TrapCode(1) }
+; nextln: jumpr r31
+
+function %trapz_i64(i64) {
+block0(v0: i64):
+  trapz v0, user1
+  return
+}
+; check: block0:
+; nextln: r3 = Or(r0, r1)
+; nextln: LoadImm { rd: Writable { reg: p5i }, imm: 0 }
+; nextln: TrapIf { rs: p3i, rt: p5i, cc: Equal, trap_code: TrapCode(1) }
+; nextln: jumpr r31

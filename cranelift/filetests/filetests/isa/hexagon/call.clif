@@ -1,0 +1,26 @@
+test compile
+set unwind_info=false
+target hexagon
+
+function %call_direct(i32) -> i32 {
+    fn0 = %g(i32) -> i32
+
+block0(v0: i32):
+    v1 = call fn0(v0)
+    return v1
+}
+; check: block0:
+; nextln: Call { info: CallInfo { dest: TestCase(%g)
+; check: jumpr r31
+
+function %call_indirect(i32, i32) -> i32 {
+    sig0 = (i32) -> i32
+block0(v0: i32, v1: i32):
+    v2 = call_indirect sig0, v0(v1)
+    return v2
+}
+; check: block0:
+; nextln: r5 = r0
+; nextln: r0 = r1
+; nextln: CallInd { info: CallInfo { dest: p5i
+; check: jumpr r31

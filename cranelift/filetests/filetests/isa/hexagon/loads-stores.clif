@@ -1,0 +1,47 @@
+test compile
+set unwind_info=false
+target hexagon
+
+function %load_store_i32(i32, i32) {
+block0(v0: i32, v1: i32):
+  store v1, v0
+  v2 = load.i32 v0
+  store v2, v0+4
+  return
+}
+; check: block0:
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 0), src: p1i }
+; nextln: Load { op: Lw, rd: Writable { reg: p4i }, mem: RegOffset(p0i, 0) }
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 4), src: p4i }
+; nextln: jumpr r31
+
+function %load_store_i64(i32, i64) {
+block0(v0: i32, v1: i64):
+  store v1, v0
+  v2 = load.i64 v0
+  store v2, v0+8
+  return
+}
+; check: block0:
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 0), src: p1i }
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 4), src: p2i }
+; nextln: Load { op: Lw, rd: Writable { reg: p6i }, mem: RegOffset(p0i, 0) }
+; nextln: Load { op: Lw, rd: Writable { reg: p8i }, mem: RegOffset(p0i, 4) }
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 8), src: p6i }
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 12), src: p8i }
+; nextln: jumpr r31
+
+function %load_store_i8_i16(i32, i8, i16) {
+block0(v0: i32, v1: i8, v2: i16):
+  store v1, v0
+  store v2, v0+1
+  v3 = load.i8 v0
+  v4 = load.i16 v0+1
+  return
+}
+; check: block0:
+; nextln: Store { op: Sb, mem: RegOffset(p0i, 0), src: p1i }
+; nextln: Store { op: Sh, mem: RegOffset(p0i, 1), src: p2i }
+; nextln: Load { op: Lb, rd: Writable { reg: p7i }, mem: RegOffset(p0i, 0) }
+; nextln: Load { op: Lh, rd: Writable { reg: p7i }, mem: RegOffset(p0i, 1) }
+; nextln: jumpr r31

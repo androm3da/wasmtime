@@ -1,0 +1,58 @@
+test compile
+set unwind_info=false
+target hexagon has_hvx
+
+function %iadd_i32x4(i32, i32x4, i32x4) {
+block0(v0: i32, v1: i32x4, v2: i32x4):
+  v3 = iadd v1, v2
+  store v3, v0
+  return
+}
+; check: v2 = vec_load(IncomingArg(0))
+; nextln: v4 = vec_load(IncomingArg(16))
+; nextln: v6 = AddW(v2, v4)
+; nextln: vec_store(RegOffset(p0i, 0), v6)
+
+function %isub_i8x16(i32, i8x16, i8x16) {
+block0(v0: i32, v1: i8x16, v2: i8x16):
+  v3 = isub v1, v2
+  store v3, v0
+  return
+}
+; check: v2 = vec_load(IncomingArg(0))
+; nextln: v4 = vec_load(IncomingArg(16))
+; nextln: v6 = SubB(v2, v4)
+; nextln: vec_store(RegOffset(p0i, 0), v6)
+
+function %splat_i32x4(i32, i32) {
+block0(v0: i32, v1: i32):
+  v2 = splat.i32x4 v1
+  store v2, v0
+  return
+}
+; check: block0:
+; nextln: VecSplat { lane_ty: W, dst: Writable { reg: p3v }, src: p1i }
+; nextln: vec_store(RegOffset(p0i, 0), v3)
+; nextln: jumpr r31
+
+function %load_store_i32x4(i32, i32x4) {
+block0(v0: i32, v1: i32x4):
+  store v1, v0
+  v2 = load.i32x4 v0
+  return
+}
+; check: v2 = vec_load(IncomingArg(0))
+; nextln: vec_store(RegOffset(p0i, 0), v2)
+; nextln: v5 = vec_load(RegOffset(p0i, 0))
+
+function %bitselect_i32x4(i32, i32x4, i32x4, i32x4) {
+block0(v0: i32, v1: i32x4, v2: i32x4, v3: i32x4):
+  v4 = bitselect v1, v2, v3
+  store v4, v0
+  return
+}
+; check: v0 = And(v2, v4)
+; nextln: VecBitNot { dst: Writable { reg: p1v }, src: p2v }
+; nextln: v1 = And(v1, v6)
+; nextln: v0 = Or(v0, v1)
+; nextln: vec_store(RegOffset(p0i, 0), v0)

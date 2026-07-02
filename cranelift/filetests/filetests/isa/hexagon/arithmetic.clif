@@ -1,0 +1,71 @@
+test compile
+set unwind_info=false
+target hexagon
+
+function %iadd_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = iadd v0, v1
+  return v2
+}
+; check: block0:
+; nextln: r0 = Add(r0, r1)
+; nextln: jumpr r31
+
+function %isub_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = isub v0, v1
+  return v2
+}
+; check: block0:
+; nextln: r0 = Sub(r0, r1)
+; nextln: jumpr r31
+
+function %iadd_imm_i32(i32) -> i32 {
+block0(v0: i32):
+  v1 = iconst.i32 42
+  v2 = iadd v0, v1
+  return v2
+}
+; check: block0:
+; nextln: LoadImm { rd: Writable { reg: p3i }, imm: 42 }
+; nextln: r0 = Add(r0, r3)
+; nextln: jumpr r31
+
+function %iadd_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  v2 = iadd v0, v1
+  return v2
+}
+; check: block0:
+; nextln: r5 = Add(r0, r2)
+; nextln: CmpRR { op: Ltu, rd: Writable { reg: p7i }, rs: p5i, rt: p0i }
+; nextln: r9 = Add(r1, r3)
+; nextln: r1 = Add(r9, r7)
+; nextln: r0 = r5
+; nextln: jumpr r31
+
+function %band_bor_bxor_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = band v0, v1
+  v3 = bor v0, v1
+  v4 = bxor v2, v3
+  return v4
+}
+; check: block0:
+; nextln: r5 = And(r0, r1)
+; nextln: r6 = Or(r0, r1)
+; nextln: r0 = Xor(r5, r6)
+; nextln: jumpr r31
+
+function %ishl_ushr_sshr_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = ishl v0, v1
+  v3 = ushr v2, v1
+  v4 = sshr v3, v1
+  return v4
+}
+; check: block0:
+; nextln: r5 = Asl(r0, r1)
+; nextln: r5 = Lsr(r5, r1)
+; nextln: r0 = Asr(r5, r1)
+; nextln: jumpr r31
