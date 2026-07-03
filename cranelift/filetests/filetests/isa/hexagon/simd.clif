@@ -8,7 +8,12 @@ block0(v0: i32, v1: i32x4, v2: i32x4):
   store v3, v0
   return
 }
-; check: v2 = vec_load(IncomingArg(0))
+; Vector args are always stack-passed (no vector-register argument path in
+; `compute_arg_locs`), so v1 lands at offset 0 and v2 at offset 16
+; (`stack_args_size` = 32). Per the even-odd-register item #9 fix,
+; `AMode::IncomingArg`'s value is `stack_args_size - offset`, so v1 (the
+; earlier, lower-offset arg) gets the larger value (32) and v2 gets 16.
+; check: v2 = vec_load(IncomingArg(32))
 ; nextln: v4 = vec_load(IncomingArg(16))
 ; nextln: v6 = AddW(v2, v4)
 ; nextln: vec_store(RegOffset(p0i, 0), v6)
@@ -19,7 +24,9 @@ block0(v0: i32, v1: i8x16, v2: i8x16):
   store v3, v0
   return
 }
-; check: v2 = vec_load(IncomingArg(0))
+; Same reasoning as %iadd_i32x4 above: v1 (offset 0) gets IncomingArg(32),
+; v2 (offset 16) gets IncomingArg(16).
+; check: v2 = vec_load(IncomingArg(32))
 ; nextln: v4 = vec_load(IncomingArg(16))
 ; nextln: v6 = SubB(v2, v4)
 ; nextln: vec_store(RegOffset(p0i, 0), v6)
@@ -41,7 +48,9 @@ block0(v0: i32, v1: i32x4):
   v2 = load.i32x4 v0
   return
 }
-; check: v2 = vec_load(IncomingArg(0))
+; Single vector arg at offset 0 with stack_args_size = 16, so
+; IncomingArg's value is 16 - 0 = 16.
+; check: v2 = vec_load(IncomingArg(16))
 ; nextln: vec_store(RegOffset(p0i, 0), v2)
 ; nextln: v5 = vec_load(RegOffset(p0i, 0))
 

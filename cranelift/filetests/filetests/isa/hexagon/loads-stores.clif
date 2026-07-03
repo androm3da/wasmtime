@@ -22,9 +22,13 @@ block0(v0: i32, v1: i64):
   store v2, v0+8
   return
 }
+; The i32 (v0) takes R0, leaving the register counter on R1 (odd); per
+; Hexagon's even-odd register-pair convention for 64-bit values (code-review
+; item #7), the i64 (v1) must round up and skip R1, landing in R3:R2 rather
+; than R2:R1.
 ; check: block0:
-; nextln: Store { op: Sw, mem: RegOffset(p0i, 0), src: p1i }
-; nextln: Store { op: Sw, mem: RegOffset(p0i, 4), src: p2i }
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 0), src: p2i }
+; nextln: Store { op: Sw, mem: RegOffset(p0i, 4), src: p3i }
 ; nextln: Load { op: Lw, rd: Writable { reg: p6i }, mem: RegOffset(p0i, 0) }
 ; nextln: Load { op: Lw, rd: Writable { reg: p8i }, mem: RegOffset(p0i, 4) }
 ; nextln: Store { op: Sw, mem: RegOffset(p0i, 8), src: p6i }

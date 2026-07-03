@@ -318,8 +318,16 @@ fn hexagon_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             rt,
             ..
         } => {
-            collector.reg_def(rd_lo);
-            collector.reg_def(rd_hi);
+            // Code-review fix (item #5): the emission sequence for this
+            // instruction (see `emit.rs`) reads `rs`/`rt` twice (once for
+            // the low-word `Mul`, again for the upper-word `mpy_up`/
+            // `mpyu_up`), so if `rd_lo`/`rd_hi` were allowed to alias `rs`/
+            // `rt` (as plain `reg_def` would permit), the first write would
+            // clobber an input before the second read of it. `reg_early_def`
+            // guarantees regalloc never assigns `rd_lo`/`rd_hi` the same
+            // physical register as any `reg_use` input.
+            collector.reg_early_def(rd_lo);
+            collector.reg_early_def(rd_hi);
             collector.reg_use(rs);
             collector.reg_use(rt);
         }

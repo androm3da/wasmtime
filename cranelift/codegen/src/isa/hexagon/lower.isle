@@ -2583,14 +2583,18 @@
             ;; Lane 0: x=[x1:x0], y=[y1:y0]
             ;; lo = x0*y0 (low 32 bits), hi = x0*y1 + x1*y0 + high32(x0*y0)
             (r0_lo Reg (hex_alu_rrr (AluOp.Mul) x0 y0))
+            (r0_hi_of_lo Reg (hex_umulhi x0 y0))
             (r0_cross1 Reg (hex_alu_rrr (AluOp.Mul) x0 y1))
             (r0_cross2 Reg (hex_alu_rrr (AluOp.Mul) x1 y0))
-            (r0_hi Reg (hex_alu_rrr (AluOp.Add) r0_cross1 r0_cross2))
+            (r0_hi_tmp Reg (hex_alu_rrr (AluOp.Add) r0_hi_of_lo r0_cross1))
+            (r0_hi Reg (hex_alu_rrr (AluOp.Add) r0_hi_tmp r0_cross2))
             ;; Lane 1: x=[x3:x2], y=[y3:y2]
             (r1_lo Reg (hex_alu_rrr (AluOp.Mul) x2 y2))
+            (r1_hi_of_lo Reg (hex_umulhi x2 y2))
             (r1_cross1 Reg (hex_alu_rrr (AluOp.Mul) x2 y3))
             (r1_cross2 Reg (hex_alu_rrr (AluOp.Mul) x3 y2))
-            (r1_hi Reg (hex_alu_rrr (AluOp.Add) r1_cross1 r1_cross2)))
+            (r1_hi_tmp Reg (hex_alu_rrr (AluOp.Add) r1_hi_of_lo r1_cross1))
+            (r1_hi Reg (hex_alu_rrr (AluOp.Add) r1_hi_tmp r1_cross2)))
         (hex_vec_build_4w r0_lo r0_hi r1_lo r1_hi)))
 
 ;;;; i64x2 shifts ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

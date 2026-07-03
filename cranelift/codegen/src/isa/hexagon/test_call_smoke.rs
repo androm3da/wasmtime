@@ -308,7 +308,9 @@ fn smoke_test_hexagon_trapz_trapnz_lowering() {
         let mut ctx = Context::for_function(func);
         let code = ctx
             .compile(&*isa, &mut Default::default())
-            .unwrap_or_else(|e| panic!("hexagon trapz/trapnz ({ty}) compile should succeed: {e:?}"));
+            .unwrap_or_else(|e| {
+                panic!("hexagon trapz/trapnz ({ty}) compile should succeed: {e:?}")
+            });
         println!(
             "trapz/trapnz ({ty}) lowering code size: {}",
             code.code_info().total_size
@@ -373,5 +375,8 @@ fn smoke_test_hexagon_br_table_lowering() {
     let code = ctx
         .compile(&*isa, &mut Default::default())
         .expect("hexagon br_table compile should succeed");
-    println!("br_table lowering code size: {}", code.code_info().total_size);
+    println!(
+        "br_table lowering code size: {}",
+        code.code_info().total_size
+    );
 }

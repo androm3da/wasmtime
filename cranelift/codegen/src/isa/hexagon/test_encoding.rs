@@ -219,15 +219,13 @@ fn test_immediate_value_encoding() {
 #[test]
 fn test_tfrimm_encoding() {
     // Rd = #s16 (A2_tfrsi), validated against `llvm-mc -arch=hexagon`.
-    // Note: unlike the pre-ISLE backend, `Inst::LoadImm` here only supports
-    // values that fit in a signed 16-bit immediate (larger constants are
-    // materialized via a separate multi-instruction sequence elsewhere in
-    // lowering, not through this variant).
+    // This only exercises values that fit in a signed 16-bit immediate,
+    // which `Inst::LoadImm` emits as a single `tfri`. For out-of-range
+    // values, `Inst::LoadImm` instead emits a multi-instruction sequence
+    // (see `test_review_fixes::test_load_imm_large_constants_not_truncated`)
+    // rather than truncating the constant to 16 bits.
     for (rd, imm) in [(3, 1337), (2, -1), (5, 32767), (1, -32768)] {
-        let inst = Inst::LoadImm {
-            rd: wreg(rd),
-            imm,
-        };
+        let inst = Inst::LoadImm { rd: wreg(rd), imm };
         assert_eq!(
             emit_instruction_u32(&inst),
             encode_tfri(rd as u32, imm) | PARSE_BITS_END
@@ -260,7 +258,10 @@ fn test_control_flow_encoding() {
 
     // CallInd: validated `callr Rs` encoding.
     let callr = emit_instruction_u32(&Inst::CallInd {
-        info: Box::new(crate::machinst::CallInfo::empty(rreg(5), crate::isa::CallConv::SystemV)),
+        info: Box::new(crate::machinst::CallInfo::empty(
+            rreg(5),
+            crate::isa::CallConv::SystemV,
+        )),
     });
     assert_eq!(callr, encode_callr(5) | PARSE_BITS_END);
 }
@@ -320,7 +321,10 @@ fn test_memory_offset_encoding() {
         };
 
         let instruction = emit_instruction_u32(&inst);
-        assert_eq!(instruction, encode_load(LoadOp::Lw, 1, 2, offset) | PARSE_BITS_END);
+        assert_eq!(
+            instruction,
+            encode_load(LoadOp::Lw, 1, 2, offset) | PARSE_BITS_END
+        );
 
         // Scaled offset is at bits[12:5] in the LD class encoding.
         let encoded_offset = (instruction >> 5) & 0xFF;

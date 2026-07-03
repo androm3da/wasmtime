@@ -24,3 +24,40 @@ block0(v0: i32, v1: i32):
 ; nextln: r0 = r1
 ; nextln: CallInd { info: CallInfo { dest: p5i
 ; check: jumpr r31
+
+; Regression test for code-review item #9: `From<StackAMode> for AMode`
+; used to pass an incoming stack-argument's `offset` straight through as
+; the `AMode::IncomingArg` value instead of inverting it to
+; `stack_args_size - offset` (the riscv64 pattern this was adapted from).
+; `compute_arg_locs` assigns increasing `offset`s to successive
+; stack-passed params, with 0 being the *lowest*-addressed byte of the
+; incoming-args area; `AMode::IncomingArg`'s value is later turned into a
+; final SP-relative offset (in `get_offset_with_state`) via
+; `sp_offset - amode_offset`, which only produces increasing addresses for
+; increasing `offset`s if the inversion happens here. Without it, argument
+; order was reversed (and, as a further symptom, the *first* stack-passed
+; argument would read one word past the end of the incoming-args area,
+; since un-inverted `IncomingArg(0)` resolves to `sp_offset - 0 =
+; sp_offset`, one past the area's last valid byte).
+;
+; This function has 9 i32 params: the first 6 (v0-v5) go in R0-R5, leaving
+; v6/v7/v8 stack-passed at `offset` 0/4/8 (`stack_args_size` rounds up from
+; 12 to 16 for 16-byte alignment). With the fix, `AMode::IncomingArg`'s
+; value is `16 - offset`, so v6 (offset 0, the earliest/lowest-addressed
+; stack arg) correctly gets the *largest* `IncomingArg` value (16), and v8
+; (offset 8) the smallest (8) -- `IncomingArg`'s value decreases as
+; `offset` increases so that the final SP-relative address increases.
+; Pre-fix, these would instead have been `IncomingArg(0)`/`IncomingArg(4)`/
+; `IncomingArg(8)`, reversing v6 and v8's relative order.
+function %call_many_stack_args(i32, i32, i32, i32, i32, i32, i32, i32, i32) -> i32 {
+block0(v0: i32, v1: i32, v2: i32, v3: i32, v4: i32, v5: i32, v6: i32, v7: i32, v8: i32):
+    v9 = iadd v6, v7
+    v10 = iadd v9, v8
+    return v10
+}
+; check: block0:
+; nextln: Load { op: Lw, rd: Writable { reg: p0i }, mem: IncomingArg(16) }
+; nextln: Load { op: Lw, rd: Writable { reg: p2i }, mem: IncomingArg(12) }
+; nextln: Load { op: Lw, rd: Writable { reg: p4i }, mem: IncomingArg(8) }
+; nextln: r7 = Add(r0, r2)
+; nextln: r0 = Add(r7, r4)

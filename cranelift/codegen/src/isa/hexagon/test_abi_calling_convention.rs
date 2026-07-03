@@ -333,3 +333,182 @@ fn test_gen_extend_instruction() {
         _ => panic!("Expected Extend instruction for unsigned extension"),
     }
 }
+
+/// Regression test for code-review item #7: `compute_arg_locs` used to
+/// assign register-pair (64-bit) arguments via a plain linear counter with
+/// no even-register rounding, despite Hexagon's documented calling
+/// convention placing 64-bit values in even-odd pairs (R1:R0, R3:R2,
+/// R5:R4). E.g. `fn(i32, i64)` used to place the `i64` in R2:R1 (odd-even)
+/// instead of the correct R3:R2 (even-odd); `next_x_reg` is now rounded up
+/// to the next even register before assigning a multi-register value's
+/// first register, burning the odd register left over from a preceding
+/// 32-bit argument.
+///
+/// Uses `SigSet` (the same ABI-argument-location machinery real
+/// compilation goes through) directly, without a full compile, to inspect
+/// exactly which registers each argument's slots were assigned.
+#[test]
+fn test_i64_arg_uses_even_odd_register_pair() {
+    use crate::ir::{AbiParam, Function, Signature, UserFuncName, types};
+    use crate::machinst::{ABIArg, ABIArgSlot, SigSet};
+    use crate::settings;
+    use alloc::vec::Vec;
+
+    let reg_slots = |args: &[ABIArg], idx: usize| -> Vec<u8> {
+        match &args[idx] {
+            ABIArg::Slots { slots, .. } => slots
+                .iter()
+                .map(|s| match s {
+                    ABIArgSlot::Reg { reg, .. } => reg.hw_enc(),
+                    ABIArgSlot::Stack { .. } => {
+                        panic!("expected a register slot, got a stack slot")
+                    }
+                })
+                .collect(),
+            _ => panic!("expected ABIArg::Slots"),
+        }
+    };
+
+    let flags = settings::Flags::new(settings::builder());
+
+    // fn(i32, i64) -> i64: the i32 takes R0 (next_x_reg becomes 1, odd), so
+    // the i64 must skip R1 and land in R3:R2, not R2:R1.
+    let mut sig = Signature::new(CallConv::SystemV);
+    sig.params.push(AbiParam::new(types::I32));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let func = Function::with_name_signature(UserFuncName::testcase("mixed"), sig.clone());
+
+    // `SigSet::new` already interns `func.signature` (that's the only
+    // signature it needs here, since this function has no callees).
+    let sig_set = SigSet::new::<HexagonMachineDeps>(&func, &flags).unwrap();
+    let abi_sig = sig_set.abi_sig_for_signature(&sig);
+    let args = sig_set.args(abi_sig).to_vec();
+
+    assert_eq!(reg_slots(&args, 0), vec![0], "i32 arg should be in R0");
+    assert_eq!(
+        reg_slots(&args, 1),
+        vec![2, 3],
+        "i64 arg should skip R1 and use R3:R2 (low=R2, high=R3)"
+    );
+
+    // fn(i64, i32): the i64 starts at an already-even register (R0), so no
+    // rounding is needed, and the following i32 continues linearly at R2.
+    let mut sig2 = Signature::new(CallConv::SystemV);
+    sig2.params.push(AbiParam::new(types::I64));
+    sig2.params.push(AbiParam::new(types::I32));
+    let func2 = Function::with_name_signature(UserFuncName::testcase("mixed2"), sig2.clone());
+
+    let sig_set2 = SigSet::new::<HexagonMachineDeps>(&func2, &flags).unwrap();
+    let abi_sig2 = sig_set2.abi_sig_for_signature(&sig2);
+    let args2 = sig_set2.args(abi_sig2).to_vec();
+
+    assert_eq!(
+        reg_slots(&args2, 0),
+        vec![0, 1],
+        "i64 arg should use R1:R0 (low=R0, high=R1) when already aligned"
+    );
+    assert_eq!(
+        reg_slots(&args2, 1),
+        vec![2],
+        "i32 arg should continue at R2"
+    );
+}
+
+/// Regression test for code-review item #8: when `gen_clobber_save`
+/// relocates the setup area for a `tail` function needing extra incoming-
+/// argument stack space (`tail_args_size > incoming_args_size`), it must
+/// reload the *old* FP value to re-save it at the new location. Hexagon's
+/// `gen_prologue_frame_setup` saves FP at the setup area's `+0` offset and
+/// LR at `+4` (matching real Hexagon hardware's `allocframe`/`deallocframe`,
+/// and riscv64's `+0`=FP layout that this code was adapted from). Before the
+/// fix, the reload used `SPOffset(incoming_args_diff + 4)` (i.e. the old
+/// *LR* slot) and stored that value as the new FP, silently substituting
+/// the old LR value for the old FP value.
+///
+/// This drives `HexagonMachineDeps::gen_clobber_save` directly (as the
+/// other tests in this file do for the sibling prologue/epilogue hooks) and
+/// inspects the generated instruction sequence's load offset.
+#[test]
+fn test_clobber_save_tail_call_reloads_correct_fp_slot() {
+    use crate::isa::hexagon::inst::*;
+    use crate::machinst::abi::FrameLayout;
+
+    let builder = settings::builder();
+    let flags = settings::Flags::new(builder);
+
+    // A `tail`-convention function whose `tail_args_size` (8) exceeds its
+    // `incoming_args_size` (0), forcing the setup-area-relocation path, with
+    // `setup_area_size > 0` so the FP/LR save-slot code actually runs.
+    let layout = FrameLayout {
+        incoming_args_size: 0,
+        tail_args_size: 8,
+        setup_area_size: 8,
+        clobbered_callee_saves: alloc::vec![],
+        fixed_frame_storage_size: 0,
+        outgoing_args_size: 0,
+        clobber_size: 0,
+        function_calls: crate::machinst::FunctionCalls::Regular,
+        stackslots_size: 0,
+        word_bytes: 4,
+    };
+
+    let insts = HexagonMachineDeps::gen_clobber_save(CallConv::Tail, &flags, &layout);
+
+    // Expect: sp -= 8; store lr at sp+4; load fp from sp+<old-fp-offset>;
+    // store fp at sp+0; fp = sp. The old FP was saved (by
+    // `gen_prologue_frame_setup`) at `+0` within the *old* setup area, which
+    // is now at `sp + incoming_args_diff` (== `sp + 8`), so the reload must
+    // read from `sp + 8 + 0 = sp + 8`, not `sp + 12` (which holds the old
+    // LR, not the old FP).
+    let mut found_fp_reload = false;
+    for inst in insts.iter() {
+        if let Inst::Load {
+            op: LoadOp::Lw,
+            rd,
+            mem: AMode::SPOffset(offset),
+        } = inst
+        {
+            if rd.to_reg().to_real_reg().unwrap().hw_enc() == 30 {
+                assert_eq!(
+                    *offset, 8,
+                    "old FP must be reloaded from sp+8 (old setup area's +0 \
+                     offset, after the sp -= 8 relocation adjustment), not \
+                     sp+12 (which holds the old LR, not the old FP)"
+                );
+                found_fp_reload = true;
+            }
+        }
+    }
+    assert!(
+        found_fp_reload,
+        "expected a Load into the frame-pointer register (R30) among the \
+         clobber-save instructions"
+    );
+
+    // Also sanity-check the surrounding sequence shape: a store of LR to
+    // the new sp+4, and a store of the (reloaded) FP to sp+0.
+    let stores_lr_at_4 = insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Store {
+                op: StoreOp::Sw,
+                mem: AMode::SPOffset(4),
+                src,
+            } if src.to_real_reg().unwrap().hw_enc() == 31
+        )
+    });
+    assert!(stores_lr_at_4, "expected LR to be re-stored at sp+4");
+
+    let stores_fp_at_0 = insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Store {
+                op: StoreOp::Sw,
+                mem: AMode::SPOffset(0),
+                src,
+            } if src.to_real_reg().unwrap().hw_enc() == 30
+        )
+    });
+    assert!(stores_fp_at_0, "expected FP to be re-stored at sp+0");
+}

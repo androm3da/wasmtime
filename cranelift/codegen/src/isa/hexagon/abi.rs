@@ -84,6 +84,19 @@ impl ABIMachineSpec for HexagonMachineDeps {
             }
 
             let (rcs, reg_tys) = Inst::rc_for_type(param.value_type)?;
+
+            // Code-review fix (item #7): Hexagon's calling convention places
+            // multi-register (64-bit and wider) integer values in even-odd
+            // register pairs (R1:R0, R3:R2, R5:R4), but a preceding 32-bit
+            // argument can leave `next_x_reg` on an odd register. Round up
+            // to the next even register before assigning this param's first
+            // register so a 64-bit value never starts on an odd register.
+            // The skipped odd register (if any) is simply left unused, per
+            // the documented convention.
+            if rcs.len() > 1 && next_x_reg % 2 != 0 {
+                next_x_reg += 1;
+            }
+
             let mut slots = ABIArgSlotVec::new();
             for (rc, reg_ty) in rcs.iter().zip(reg_tys.iter()) {
                 let next_reg = if next_x_reg <= x_end && *rc == RegClass::Int {
@@ -278,18 +291,29 @@ impl ABIMachineSpec for HexagonMachineDeps {
         if frame_layout.setup_area_size > 0 {
             // allocframe equivalent:
             // sp = sp - 8
-            // mem[sp+4] = fp
-            // mem[sp+0] = lr
+            // mem[sp+0] = fp
+            // mem[sp+4] = lr
             // fp = sp
+            //
+            // This matches real Hexagon hardware's `allocframe`/`deallocframe`
+            // instructions, which store/load the LR:FP register pair as a
+            // single 64-bit doubleword (per the Hexagon PRM's stack-structure
+            // description): on this little-endian target that places FP (the
+            // pair's low register) at the lower address (+0, where the FP
+            // register itself points) and LR (the pair's high register) at
+            // +4. It also matches the generic Cranelift unwind framework's
+            // hardcoded assumption (`isa/unwind/systemv.rs`) that FP is saved
+            // at the base (+0) of the pushed setup area; only LR's offset is
+            // adjustable per-target (via `RegisterMapper::lr_offset`).
             insts.extend(Self::gen_sp_reg_adjust(-8));
             insts.push(Inst::gen_store(
-                AMode::SPOffset(4),
+                AMode::SPOffset(0),
                 fp_reg(),
                 I32,
                 MemFlagsData::trusted(),
             ));
             insts.push(Inst::gen_store(
-                AMode::SPOffset(0),
+                AMode::SPOffset(4),
                 link_reg(),
                 I32,
                 MemFlagsData::trusted(),
@@ -323,17 +347,17 @@ impl ABIMachineSpec for HexagonMachineDeps {
 
         if frame_layout.setup_area_size > 0 {
             // deallocframe equivalent:
-            // lr = mem[sp+0]
-            // fp = mem[sp+4]
+            // fp = mem[sp+0]
+            // lr = mem[sp+4]
             // sp = sp + 8
             insts.push(Inst::gen_load(
-                writable_link_reg(),
+                writable_fp_reg(),
                 AMode::SPOffset(0),
                 I32,
                 MemFlagsData::trusted(),
             ));
             insts.push(Inst::gen_load(
-                writable_fp_reg(),
+                writable_link_reg(),
                 AMode::SPOffset(4),
                 I32,
                 MemFlagsData::trusted(),
@@ -377,12 +401,24 @@ impl ABIMachineSpec for HexagonMachineDeps {
             insts.extend(Self::gen_sp_reg_adjust(-(incoming_args_diff as i32)));
 
             if setup_frame {
+                // Write the lr position on the stack again, as it hasn't
+                // changed since it was pushed in `gen_prologue_frame_setup`.
                 insts.push(Inst::gen_store(
-                    AMode::SPOffset(0),
+                    AMode::SPOffset(4),
                     link_reg(),
                     I32,
                     MemFlagsData::trusted(),
                 ));
+                // `gen_prologue_frame_setup` saves FP at the setup area's
+                // `+0` offset and LR at `+4` (matching real Hexagon
+                // hardware's `allocframe`/`deallocframe`, which store/load
+                // the LR:FP register pair as a single little-endian
+                // doubleword, and matching riscv64's `+0`=FP layout that
+                // this was adapted from). The old FP must therefore be
+                // reloaded from `incoming_args_diff + 0`, not
+                // `incoming_args_diff + 4` (which is where the old *LR*
+                // lives); using the latter would silently install the old
+                // LR value as the new FP.
                 insts.push(Inst::gen_load(
                     writable_fp_reg(),
                     AMode::SPOffset(i64::from(incoming_args_diff)),
@@ -390,7 +426,7 @@ impl ABIMachineSpec for HexagonMachineDeps {
                     MemFlagsData::trusted(),
                 ));
                 insts.push(Inst::gen_store(
-                    AMode::SPOffset(4),
+                    AMode::SPOffset(0),
                     fp_reg(),
                     I32,
                     MemFlagsData::trusted(),

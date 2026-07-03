@@ -66,7 +66,7 @@ impl crate::isa::unwind::systemv::RegisterMapper<Reg> for RegisterMapper {
     }
 
     fn fp(&self) -> Option<u16> {
-        // R29 is the frame pointer in Hexagon
+        // R30 is the frame pointer in Hexagon (R29 is the stack pointer).
         regs::fp_reg().to_real_reg().map(|rr| rr.hw_enc() as u16)
     }
 
@@ -76,8 +76,14 @@ impl crate::isa::unwind::systemv::RegisterMapper<Reg> for RegisterMapper {
     }
 
     fn lr_offset(&self) -> Option<u32> {
-        // Link register is saved at offset 8 from stack pointer (8-byte aligned)
-        Some(8)
+        // `gen_prologue_frame_setup` stores the FP:LR pair as
+        // `mem[sp+0] = fp; mem[sp+4] = lr`, matching real Hexagon
+        // hardware's `allocframe`/`deallocframe` instructions (which
+        // store/load the LR:FP register pair as a single little-endian
+        // doubleword) and matching the generic unwind framework's
+        // hardcoded assumption that FP is saved at the pushed area's base
+        // (`+0`). LR is therefore 4 bytes above the saved FP.
+        Some(4)
     }
 }
 

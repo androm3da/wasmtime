@@ -66,7 +66,8 @@ fn test_sub_operand_order_is_not_naively_swapped() {
     // computation, and that swapping the two source registers changes the
     // encoded instruction (i.e. the source operands are not being ignored
     // or conflated).
-    let naive_rs_rt_layout = |rd: u32, rs: u32, rt: u32| (0xF3u32 << 24) | (rs << 16) | (rt << 8) | rd;
+    let naive_rs_rt_layout =
+        |rd: u32, rs: u32, rt: u32| (0xF3u32 << 24) | (rs << 16) | (rt << 8) | rd;
 
     let actual = alu_rrr(AluOp::Sub, 0, 1, 2);
     let naive = naive_rs_rt_layout(0, 1, 2) | PARSE_BITS_END;
@@ -95,7 +96,10 @@ fn test_arithmetic_instruction_encoding() {
         );
 
         let rs_or_rt_nonzero = ((encoded >> 16) & 0x1F) > 0 || ((encoded >> 8) & 0x1F) > 0;
-        assert!(rs_or_rt_nonzero, "{op:?} should have a non-zero operand field");
+        assert!(
+            rs_or_rt_nonzero,
+            "{op:?} should have a non-zero operand field"
+        );
     }
 
     // r0=add(r1,r2); llvm-mc golden: 0xF301_C200.

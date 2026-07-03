@@ -71,7 +71,23 @@ impl AMode {
 impl From<StackAMode> for AMode {
     fn from(amode: StackAMode) -> Self {
         match amode {
-            StackAMode::IncomingArg(offset, _) => AMode::IncomingArg(offset),
+            // Code-review fix (item #9): `offset` (from `compute_arg_locs`)
+            // increases with each successive stack-passed argument, with 0
+            // at the *lowest* address in the incoming-args area (nearest the
+            // callee's own frame). `get_offset_with_state` below computes
+            // the final SP-relative offset as `sp_offset - amode_offset`,
+            // where `sp_offset` is the fixed SP-relative offset to that
+            // area's lowest-address boundary; for the final offset to
+            // *increase* (move to higher, later addresses) as `offset`
+            // increases, as it must, the value stored here has to
+            // *decrease* as `offset` increases, i.e. it must be inverted to
+            // `stack_args_size - offset` (matching riscv64). Passing
+            // `offset` straight through, as before, made the final offset
+            // decrease as `offset` increases, reversing the order of all
+            // stack-passed arguments.
+            StackAMode::IncomingArg(offset, stack_args_size) => {
+                AMode::IncomingArg(i64::from(stack_args_size) - offset)
+            }
             StackAMode::Slot(offset) => AMode::SlotOffset(offset),
             StackAMode::OutgoingArg(offset) => AMode::SPOffset(offset),
         }

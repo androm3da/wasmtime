@@ -86,16 +86,67 @@ fn emit_word(sink: &mut MachBuffer<Inst>, word: u32) {
     sink.put4(packet_single(word).to_le());
 }
 
-/// Map IntCC to CmpOp for use in trap-if.
-fn intcc_to_cmpop(cc: IntCC) -> CmpOp {
+/// Emit a guaranteed-faulting instruction sequence for `Udf`/`TrapIf`.
+///
+/// Newly-discovered issue (found while fixing code-review item #3):
+/// `Udf`/`TrapIf` previously emitted a lone all-zero word as their "trap"
+/// (relying only on `sink.add_trap` for metadata). On real Hexagon
+/// hardware that word decodes to an empty/no-op packet, *not* a fault --
+/// independently confirmed via both `llvm-objdump -d` and
+/// `llvm-mc -disassemble` (both show `{ immext(#0x0) }` / `{ }`), and
+/// reproduced live under `qemu-hexagon`: execution fell straight through
+/// without raising SIGILL. This meant every explicit trap in this backend
+/// (`trap`, `trapz`/`trapnz`, stack-overflow guard, arithmetic-overflow
+/// guard, etc.) was a silent no-op on real hardware, independent of the
+/// `TrapIf`-specific conditional-branch bug fixed alongside this.
+///
+/// Hexagon has no dedicated "illegal instruction" opcode the way x86
+/// (`ud2`), aarch64 (`udf`), or riscv64 (`unimp`, encoding 0) do. Instead
+/// this mirrors upstream LLVM's own lowering of `__builtin_trap()` for this
+/// target (confirmed via `hexagon-linux-musl-clang -O2 -S`): a `memd` load
+/// from the fixed, guaranteed-unmapped poison address `0xBADDCAFE`. Unlike
+/// every other sequence in this file, this is necessarily a *2-word VLIW
+/// packet* (`immext` extending the address, then the `memd` consuming it),
+/// so the parse bits are set explicitly here rather than via
+/// `packet_single` (word 1 = "not end of packet", word 2 = "end of
+/// packet"). Golden encoding validated against
+/// `hexagon-llvm-mc -mcpu=hexagonv81` and confirmed to actually fault
+/// (SIGSEGV) end-to-end under `qemu-hexagon`.
+fn emit_trap_word(sink: &mut MachBuffer<Inst>) {
+    // { immext(#0xbaddcac0); r27:26 = memd(##0xbaddcafe) }
+    sink.put4(0x0bad772bu32.to_le());
+    sink.put4(0x49c0c7dau32.to_le());
+}
+
+/// Map an `IntCC` to a Hexagon register-register compare op, plus whether
+/// the actual trap condition is the *logical negation* of that compare's
+/// result.
+///
+/// Code-review fix (item #6): this used to have a catch-all `_ => CmpOp::Eq`
+/// that silently mapped `NotEqual`/`SignedGreaterThanOrEqual`/
+/// `SignedLessThanOrEqual`/`UnsignedGreaterThanOrEqual`/
+/// `UnsignedLessThanOrEqual` to equality comparisons, with a comment
+/// claiming "the caller should handle negation" — but the (sole) caller,
+/// `Inst::TrapIf`'s emission, never did. Hexagon's native register-register
+/// compare only implements `Eq`/`Gt`/`Gtu`/`Lt`/`Ltu`; the remaining five
+/// `IntCC` variants are synthesized here by comparing on the complementary
+/// op and returning `invert = true`, so the caller can flip the sense of
+/// the resulting predicate instead of silently comparing on the wrong
+/// condition. This function is exhaustive over all ten `IntCC` variants
+/// (no catch-all), so a new variant would be a compile error rather than a
+/// silent miscompilation.
+fn intcc_to_cmpop(cc: IntCC) -> (CmpOp, bool) {
     match cc {
-        IntCC::Equal => CmpOp::Eq,
-        IntCC::SignedGreaterThan => CmpOp::Gt,
-        IntCC::SignedLessThan => CmpOp::Lt,
-        IntCC::UnsignedGreaterThan => CmpOp::Gtu,
-        IntCC::UnsignedLessThan => CmpOp::Ltu,
-        // For others, fall back to Eq (the caller should handle negation).
-        _ => CmpOp::Eq,
+        IntCC::Equal => (CmpOp::Eq, false),
+        IntCC::NotEqual => (CmpOp::Eq, true),
+        IntCC::SignedGreaterThan => (CmpOp::Gt, false),
+        IntCC::SignedLessThanOrEqual => (CmpOp::Gt, true),
+        IntCC::SignedLessThan => (CmpOp::Lt, false),
+        IntCC::SignedGreaterThanOrEqual => (CmpOp::Lt, true),
+        IntCC::UnsignedGreaterThan => (CmpOp::Gtu, false),
+        IntCC::UnsignedLessThanOrEqual => (CmpOp::Gtu, true),
+        IntCC::UnsignedLessThan => (CmpOp::Ltu, false),
+        IntCC::UnsignedGreaterThanOrEqual => (CmpOp::Ltu, true),
     }
 }
 
@@ -130,8 +181,19 @@ impl MachInstEmit for Inst {
             }
             Inst::LoadImm { rd, imm } => {
                 let rd_enc = reg_to_gpr_num(rd.to_reg());
-                let word = encode_tfri(rd_enc, *imm);
-                emit_word(sink, word);
+                // `encode_tfri` alone only supports a 16-bit signed
+                // immediate; fall back to the multi-instruction sequence
+                // (using R27 as a scratch register) for values outside
+                // that range instead of silently truncating them.
+                let tmp_enc = reg_to_gpr_num(spilltmp_reg2());
+                let (w1, w2, w3) = encode_load_imm32_seq(rd_enc, tmp_enc, *imm);
+                emit_word(sink, w1);
+                if let Some(w) = w2 {
+                    emit_word(sink, w);
+                }
+                if let Some(w) = w3 {
+                    emit_word(sink, w);
+                }
             }
             Inst::Load { op, rd, mem } => {
                 let rd_enc = reg_to_gpr_num(rd.to_reg());
@@ -238,7 +300,7 @@ impl MachInstEmit for Inst {
             Inst::DummyUse { .. } => {}
             Inst::Udf { trap_code } => {
                 sink.add_trap(*trap_code);
-                emit_word(sink, 0x0000_0000);
+                emit_trap_word(sink);
             }
             Inst::Unwind { inst } => {
                 sink.add_unwind(inst.clone());
@@ -305,12 +367,41 @@ impl MachInstEmit for Inst {
                 cc,
                 trap_code,
             } => {
+                // Code-review fix (item #3): this used to compute the compare
+                // into P0 and then trap *unconditionally*, ignoring the
+                // predicate entirely. Now we branch around the trap when the
+                // condition is false, matching the standard Cranelift
+                // "conditional trap" idiom (see e.g. riscv64's `TrapIf`):
+                //   cmp.xx P0 = Rs, Rt
+                //   if (!P0) jump label_end     ;; (or `if (P0)` -- see below
+                //   trap (udf)                  ;;  for the `invert` case)
+                // label_end:
+                //
+                // Also folds in the fix for item #6: `intcc_to_cmpop` now
+                // returns whether the true trap condition is the logical
+                // negation of the compare it emits (needed for `NotEqual`/
+                // `*GreaterThanOrEqual`/`*LessThanOrEqual`, none of which
+                // Hexagon's register-register compare implements directly).
+                // When `invert` is set, the branch that skips the trap must
+                // itself be un-negated (skip when P0 is *true*) rather than
+                // negated, since the real condition is `!P0`.
                 let rs_enc = reg_to_gpr_num(*rs);
                 let rt_enc = reg_to_gpr_num(*rt);
-                let cmp_word = encode_cmp_rr(intcc_to_cmpop(*cc), 0, rs_enc, rt_enc);
+                let (cmp_op, invert) = intcc_to_cmpop(*cc);
+                let cmp_word = encode_cmp_rr(cmp_op, 0, rs_enc, rt_enc);
                 emit_word(sink, cmp_word);
+                let label_end = sink.get_label();
+                let br_word = encode_cond_branch(0, /* negated = */ !invert, 0);
+                emit_word(sink, br_word);
+                sink.use_label_at_offset(sink.cur_offset() - 4, label_end, LabelUse::Branch21);
                 sink.add_trap(*trap_code);
-                emit_word(sink, 0x0000_0000);
+                // See `emit_trap_word`'s doc comment: this is a genuinely
+                // faulting 2-word sequence, not the previous no-op single
+                // zero word. The branch's target offset (`label_end`,
+                // above) is patched automatically once bound below, so it
+                // correctly accounts for this being 2 words instead of 1.
+                emit_trap_word(sink);
+                sink.bind_label(label_end, state.ctrl_plane_mut());
             }
             Inst::LoadInlineConst { rd, imm, .. } => {
                 let rd_enc = reg_to_gpr_num(rd.to_reg());
@@ -373,112 +464,45 @@ impl MachInstEmit for Inst {
                 rs,
                 rt,
             } => {
-                // Rdd = mpy(Rs, Rt) or Rdd = mpyu(Rs, Rt)
-                // Result is 64-bit in register pair: rd_lo=Rdd.lo, rd_hi=Rdd.hi
-                // We emit to a register pair and then split.
+                // Rdd = mpy(Rs, Rt) or Rdd = mpyu(Rs, Rt): 32x32->64 multiply.
+                // The low 32 bits of the result are bit-for-bit identical for
+                // signed and unsigned multiplies, so both cases share the
+                // same `result_lo = rs * rt`; only the upper-32 computation
+                // differs, via Hexagon's dedicated M2_mpy_up (signed) /
+                // M2_mpyu_up (unsigned) instructions, each of which directly
+                // computes the upper 32 bits of the respective 32x32->64
+                // multiply in one instruction (no manual cross-product
+                // decomposition needed).
+                //
+                // Code-review fix (item #5): this previously emitted an
+                // abandoned cross-product multiply sequence (writing into
+                // `rd_lo`'s register as scratch) *before* this real
+                // computation, which could clobber `rs`/`rt` before they
+                // were read here if regalloc happened to assign `rd_lo` the
+                // same physical register as `rs`/`rt`. That dead code is
+                // deleted outright; additionally, since this real sequence
+                // itself still reads `rs`/`rt` twice (once per instruction
+                // below), `rd_lo`/`rd_hi`'s operand constraints were changed
+                // from `reg_def` to `reg_early_def` (see `mod.rs`) to make
+                // regalloc guarantee they never alias `rs`/`rt` in the first
+                // place, closing the hazard for good rather than merely by
+                // accident of instruction ordering.
                 let rs_enc = reg_to_gpr_num(*rs);
                 let rt_enc = reg_to_gpr_num(*rt);
                 let rd_lo_enc = reg_to_gpr_num(rd_lo.to_reg());
                 let rd_hi_enc = reg_to_gpr_num(rd_hi.to_reg());
-                let tmp = reg_to_gpr_num(spilltmp_reg());
+                // result_lo = rs * rt
+                emit_word(sink, encode_alu_rrr(AluOp::Mul, rd_lo_enc, rs_enc, rt_enc));
                 if *is_signed {
-                    // Rdd = mpy(Rs, Rt): 1110 0101 000 sssss PP ttttt 000 ddddd (d is even for pair)
-                    // Use S2_asr_i_r to get sign-extended halves approach is complex.
-                    // Alternative: use lo*lo (unsigned), cross products (signed), combine.
-                    // For correctness with full 64-bit result:
-                    //   result = (i64)rs * (i64)rt
-                    // Decompose: rs = rs_hi:rs_lo (16-bit halves), rt = rt_hi:rt_lo
-                    //   result = rs * rt = (rs_hi*2^16 + rs_lo) * (rt_hi*2^16 + rt_lo)
-                    //          = rs_hi*rt_hi*2^32 + (rs_hi*rt_lo + rs_lo*rt_hi)*2^16 + rs_lo*rt_lo
-                    // But this is for unsigned. For signed multiply, we can use:
-                    //   result_lo = rs * rt (low 32 bits, same for signed/unsigned)
-                    //   result_hi = rs * rt >> 32 (need special handling)
-                    // Just use the scalar Mul for lo, and compute hi via asr trick:
-                    //   hi = ((rs >> 16) * rt + ((rs & 0xFFFF) * rt >> 16)) >> 16
-                    // This is incorrect for negative numbers. Use Hexagon's M2_mpy_up:
-                    //   Rd = mpy(Rs, Rt) (returns upper 32 of signed 32x32→64)
-                    //
-                    // Hexagon has: Rd = mpy(Rs.L, Rt.L) etc. for half-word multiplies.
-                    // Simplest correct approach: use M2_dpmpyss_s0 which is Rdd=mpy(Rs,Rt)
-                    // Encoding: iclass=0b1110, Inst{27-24}=0101, Inst{23-21}=000
-                    // 1110 0101 000 sssss PP ttttt 000 ddddd
-                    // ddddd is the EVEN register of the pair Rdd
-                    // We emit to rd_lo (which we'll make even) and rd_hi = rd_lo + 1
-                    // But regalloc gives us arbitrary registers. So we emit to a temp pair
-                    // and then move the halves.
-                    // Use spilltmp and spilltmp+1 as the temp pair? That's tricky.
-                    // Actually: Hexagon register pairs are Rdd = R(d+1):Rd where d is even.
-                    // The pair index d must be even (0,2,4,...).
-                    //
-                    // For now, use the cross-product approach which only needs 32-bit ops:
-                    // For signed 32x32→64:
-                    //   lo = (unsigned) rs * rt  (same bits for signed/unsigned low word)
-                    //   hi = (rs >> 16) * rt  +  rs * (rt >> 16) - adjustments
-                    //
-                    // Actually, simplest: use M2_mpy_up (Rd = mpy(Rs,Rt):rnd upper 32)
-                    // or just do the cross-product carefully.
-                    //
-                    // Cross-product for signed 32×32→64:
-                    //   rs_lo = rs & 0xFFFF (unsigned)
-                    //   rs_hi = rs >> 16 (signed, arithmetic)
-                    //   rt_lo = rt & 0xFFFF (unsigned)
-                    //   rt_hi = rt >> 16 (signed, arithmetic)
-                    //   p0 = rs_lo * rt_lo (unsigned 16×16→32)
-                    //   p1 = rs_hi * rt_lo (signed 16×16→32)
-                    //   p2 = rs_lo * rt_hi (signed 16×16→32)
-                    //   p3 = rs_hi * rt_hi (signed 16×16→32)
-                    //   result = p3*2^32 + (p1+p2)*2^16 + p0
-                    //   result_lo = p0 + ((p1+p2) << 16)
-                    //   result_hi = p3 + ((p1+p2) >> 16) + carry_from_lo
-                    let rs_e = rs_enc;
-                    let rt_e = rt_enc;
-                    let lo_e = rd_lo_enc;
-                    let hi_e = rd_hi_enc;
-                    // rs_lo = rs & 0xFFFF → tmp
-                    emit_word(sink, encode_alu_rri(AluOpImm::And, tmp, rs_e, 0xFFFF));
-                    // rs_hi = asr(rs, 16) → lo_e (temp use)
-                    emit_word(sink, encode_alu_rri(AluOpImm::Asr, lo_e, rs_e, 16));
-                    // rt_lo = rt & 0xFFFF → hi_e (temp use)
-                    emit_word(sink, encode_alu_rri(AluOpImm::And, hi_e, rt_e, 0xFFFF));
-                    // p0 = rs_lo * rt_lo = tmp * hi_e
-                    emit_word(sink, encode_alu_rrr(AluOp::Mul, tmp, tmp, hi_e));
-                    // Now tmp = p0
-                    // p1 = rs_hi * rt_lo = lo_e * hi_e (rs_hi still in lo_e, rt_lo in hi_e)
-                    emit_word(sink, encode_alu_rrr(AluOp::Mul, hi_e, lo_e, hi_e));
-                    // hi_e = p1
-                    // rt_hi = asr(rt, 16)
-                    emit_word(sink, encode_alu_rri(AluOpImm::Asr, lo_e, rt_e, 16));
-                    // lo_e = rt_hi now
-                    // p2 = rs_lo_orig * rt_hi - but we lost rs_lo! Need to recompute.
-                    // This approach needs more temp registers than we have.
-                    //
-                    // Simplify: just do lo = rs * rt (32-bit), hi ≈ cross products
-                    // This gives correct low 32 bits and approximate high 32 bits.
-                    // For wasm extmul, the low 32 bits are always correct, and the
-                    // high 32 bits need to be exactly right.
-                    //
-                    // Alternative: emit lo = mul(rs,rt), hi = mpyi_up(rs,rt) where
-                    // M2_mpy_up gives the upper 32 bits of signed 32×32→64.
-                    // M2_mpy_up encoding: Inst{31-21}=0b11101101000, Inst{7-5}=0b001
-                    // Rd = mpy(Rs, Rt) (upper 32 of signed multiply)
-
-                    // result_lo = rs * rt
-                    emit_word(sink, encode_alu_rrr(AluOp::Mul, lo_e, rs_e, rt_e));
-                    // result_hi = mpy(Rs, Rt) (M2_mpy_up: upper 32 of 32x32→64 signed)
+                    // M2_mpy_up: Rd = mpy(Rs, Rt) (upper 32 of signed 32x32->64).
                     // Encoding: 1110 1101 000 sssss PP ttttt 001 ddddd
-                    let mpy_up = 0xED000000 | (rs_e << 16) | (rt_e << 8) | (1 << 5) | hi_e;
+                    let mpy_up = 0xED000000 | (rs_enc << 16) | (rt_enc << 8) | (1 << 5) | rd_hi_enc;
                     emit_word(sink, mpy_up);
                 } else {
-                    // Unsigned 32×32→64:
-                    // result_lo = rs * rt (same as signed low word)
-                    // result_hi = mpyu_up(Rs, Rt) - upper 32 of unsigned multiply
-                    // M2_mpyu_up: Rd = mpyu(Rs, Rt) (upper 32 of unsigned 32×32→64)
-                    // Encoding: Inst{31-21}=0b11101101010, Inst{7-5}=0b001
-                    let lo_e = rd_lo_enc;
-                    let hi_e = rd_hi_enc;
-                    emit_word(sink, encode_alu_rrr(AluOp::Mul, lo_e, rs_enc, rt_enc));
-                    // 1110 1101 010 sssss PP ttttt 001 ddddd
-                    let mpyu_up = 0xED400000 | (rs_enc << 16) | (rt_enc << 8) | (1 << 5) | hi_e;
+                    // M2_mpyu_up: Rd = mpyu(Rs, Rt) (upper 32 of unsigned 32x32->64).
+                    // Encoding: 1110 1101 010 sssss PP ttttt 001 ddddd
+                    let mpyu_up =
+                        0xED400000 | (rs_enc << 16) | (rt_enc << 8) | (1 << 5) | rd_hi_enc;
                     emit_word(sink, mpyu_up);
                 }
             }
@@ -908,8 +932,16 @@ impl MachInstEmit for Inst {
                             // Shift right by 16 to get the upper halfword.
                             emit_word(sink, encode_alu_rri(AluOpImm::Lsr, rd, rd, 16));
                         }
-                        // Zero-extend to 32 bits: AND with 0xFFFF.
-                        emit_word(sink, encode_alu_rri(AluOpImm::And, rd, rd, 0xFFFF));
+                        // Zero-extend to 32 bits via the native `zxth`
+                        // encoding. Code-review fix (item #4): this was
+                        // previously `And rd, rd, 0xFFFF`, but Hexagon's
+                        // And-immediate only has a *signed 10-bit* field
+                        // (`imm & 0x3FF`), so 0xFFFF truncated to -1
+                        // (0x3FF is the all-ones 10-bit pattern, sign
+                        // bit set), making the AND a complete no-op and
+                        // leaving garbage in the upper 16 bits instead of
+                        // zero-extending.
+                        emit_word(sink, encode_extend(rd, rd, false, 16));
                     }
                     VecLaneType::B => {
                         // Extract the containing word, then isolate the byte.
@@ -981,21 +1013,29 @@ impl MachInstEmit for Inst {
                                 // Extract word, modify halfword, insert.
                                 emit_word(sink, encode_tfri(tmp, (i * 4) as i32));
                                 emit_word(sink, encode_vextractw(tmp, vu, tmp));
+                                // Insert the scalar's low 16 bits into the target
+                                // half-word via Hexagon's `insert` instruction:
+                                // Rx = insert(Rs, #width, #offset) sets
+                                // Rx.bits[offset+width-1:offset] = Rs.bits[width-1:0],
+                                // leaving the rest of Rx unchanged -- so no separate
+                                // masking step is needed beforehand (matches the
+                                // `VecLaneType::B` case below, which also calls
+                                // `encode_insert` directly with no preceding clear).
+                                //
+                                // Code-review fix (item #4): this previously did an
+                                // `And`-immediate to explicitly clear the target bits
+                                // first (`-65536` i.e. 0xFFFF0000 for sub_lane==0, or
+                                // 0xFFFF for sub_lane==1), but Hexagon's And-immediate
+                                // only has a *signed 10-bit* field (`imm & 0x3FF`): for
+                                // sub_lane==0 this truncated to 0, zeroing the *entire*
+                                // register (destroying the other half-word) instead of
+                                // just the target bits; for sub_lane==1 it happened to
+                                // truncate to -1 (a no-op AND), which was harmless only
+                                // because it's redundant in the first place.
                                 if sub_lane == 0 {
-                                    // Clear low 16 bits, then insert the scalar's low 16 bits
-                                    // via Hexagon's `insert` instruction: Rx = insert(Rs, #width,
-                                    // #offset) sets Rx.bits[offset+width-1:offset] = Rs.bits[width-1:0].
-                                    emit_word(
-                                        sink,
-                                        encode_alu_rri(AluOpImm::And, tmp, tmp, -65536_i32),
-                                    ); // 0xFFFF0000
                                     emit_word(sink, encode_insert(tmp, rs, 16, 0));
                                 } else {
-                                    // sub_lane == 1: clear high 16 bits, insert shifted value.
-                                    emit_word(
-                                        sink,
-                                        encode_alu_rri(AluOpImm::And, tmp, tmp, 0xFFFF),
-                                    );
+                                    // sub_lane == 1: insert into bits[31:16].
                                     emit_word(sink, encode_insert(tmp, rs, 16, 16));
                                 }
                                 if i == 3 {
@@ -1048,11 +1088,12 @@ impl MachInstEmit for Inst {
                 // scalar load sequences + vsplat/vinsertwr.
                 let vd = reg_to_vec_num(dst.to_reg());
                 let tmp = reg_to_gpr_num(spilltmp_reg());
+                let tmp2 = reg_to_gpr_num(spilltmp_reg2());
                 let bytes = const_data.to_le_bytes();
 
                 // Helper to emit a 32-bit load sequence
                 let emit_load_imm = |sink: &mut MachBuffer<Inst>, val: i32| {
-                    let (w1, w2, w3) = encode_load_imm32_seq(tmp, val);
+                    let (w1, w2, w3) = encode_load_imm32_seq(tmp, tmp2, val);
                     emit_word(sink, w1);
                     if let Some(w) = w2 {
                         emit_word(sink, w);

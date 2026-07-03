@@ -260,7 +260,7 @@ pub fn encode_cmp_ri(op: CmpOp, pd: u32, rs: u32, imm: i32) -> u32 {
 /// Total: 22 stored bits of word-offset → 24-bit byte range.
 fn pack_call_jump_imm(imm: u32) -> u32 {
     let upper = (imm >> 13) & 0x1FF; // imm{21:13} -> 9 bits
-    let lower = imm & 0x1FFF;        // imm{12:0}  -> 13 bits
+    let lower = imm & 0x1FFF; // imm{12:0}  -> 13 bits
     (upper << 16) | (lower << 1)
 }
 
@@ -281,10 +281,10 @@ fn pack_call_jump_imm(imm: u32) -> u32 {
 ///
 /// Total: 15 stored bits of word-offset → 17-bit byte range.
 fn pack_cond_branch_imm(imm: u32) -> u32 {
-    let b14_13 = (imm >> 13) & 0x3;  // imm{14:13} -> 2 bits
-    let b12_8 = (imm >> 8) & 0x1F;   // imm{12:8}  -> 5 bits
-    let b7 = (imm >> 7) & 0x1;       // imm{7}     -> 1 bit
-    let b6_0 = imm & 0x7F;           // imm{6:0}   -> 7 bits
+    let b14_13 = (imm >> 13) & 0x3; // imm{14:13} -> 2 bits
+    let b12_8 = (imm >> 8) & 0x1F; // imm{12:8}  -> 5 bits
+    let b7 = (imm >> 7) & 0x1; // imm{7}     -> 1 bit
+    let b6_0 = imm & 0x7F; // imm{6:0}   -> 7 bits
     (b14_13 << 22) | (b12_8 << 16) | (b7 << 13) | (b6_0 << 1)
 }
 
@@ -745,9 +745,24 @@ pub fn encode_load_imm32(rd: u32, imm: i32) -> u32 {
 /// Encode a multi-instruction sequence to load an arbitrary 32-bit value.
 /// Returns (instr1, instr2_opt, instr3_opt).
 ///
-/// Purely delegates to `encode_tfri` and `encode_alu_rri` (`Asl`/`Or`), both
-/// already validated against `hexagon-llvm-mc -mcpu=hexagonv81` above.
-pub fn encode_load_imm32_seq(rd: u32, imm: i32) -> (u32, Option<u32>, Option<u32>) {
+/// `tmp` is a second scratch GPR (distinct from `rd`) used to hold the
+/// high half while it is inserted into `rd`; callers must pass a register
+/// that is dead across this sequence (e.g. a pinned spill-temp register).
+///
+/// The general (full 32-bit) case previously combined the high and low
+/// halves with `or(rd, rd, #lo16)`, but `AluOpImm::Or`'s immediate field is
+/// only 10 bits wide (see `encode_alu_rri`), so any `lo16` outside
+/// `[-512, 511]` was silently truncated, corrupting the loaded constant.
+/// This is fixed by combining the halves with `insert` (`encode_insert`,
+/// already validated against `hexagon-llvm-mc`) instead, which takes its
+/// source bits from a register rather than a width-limited immediate field:
+/// `tfri(rd, lo16)` and `tfri(tmp, hi16)` each load 16 bits verbatim into
+/// the destination's low half (bits{15:0}) regardless of hardware sign
+/// extension into bits{31:16}, since that sign extension is simply
+/// discarded by the subsequent `insert(rd, tmp, #16, #16)`, which overwrites
+/// `rd`'s bits{31:16} with `tmp`'s bits{15:0} and leaves `rd`'s bits{15:0}
+/// untouched.
+pub fn encode_load_imm32_seq(rd: u32, tmp: u32, imm: i32) -> (u32, Option<u32>, Option<u32>) {
     let val = imm as u32;
     if val <= 0x7FFF || (val >= 0xFFFF8000) {
         // Fits in signed 16-bit
@@ -761,13 +776,13 @@ pub fn encode_load_imm32_seq(rd: u32, imm: i32) -> (u32, Option<u32>, Option<u32
             None,
         )
     } else {
-        // Full 32-bit: tfri(hi16) + asl(16) + or(lo16)
+        // Full 32-bit: tfri(rd, lo16) + tfri(tmp, hi16) + insert(rd, tmp, #16, #16)
         let hi = (val >> 16) as i32;
         let lo = (val & 0xFFFF) as i32;
         (
-            encode_tfri(rd, hi),
-            Some(encode_alu_rri(AluOpImm::Asl, rd, rd, 16)),
-            Some(encode_alu_rri(AluOpImm::Or, rd, rd, lo)),
+            encode_tfri(rd, lo),
+            Some(encode_tfri(tmp, hi)),
+            Some(encode_insert(rd, tmp, 16, 16)),
         )
     }
 }
