@@ -210,17 +210,27 @@ impl MachInstEmit for Inst {
                 emit_word(sink, word);
             }
             Inst::CmpRR { op, rd, rs, rt } => {
+                // Code-review fix (item #17): `cmp.xx` writes a predicate
+                // register (P0-P3), a register file entirely disjoint from
+                // the GPRs regalloc thinks this instruction defines. Compute
+                // into the fixed scratch predicate P0, then mux it back into
+                // the actual destination GPR, mirroring `SfCmp`/`DfCmp`.
                 let rd_enc = reg_to_gpr_num(rd.to_reg());
                 let rs_enc = reg_to_gpr_num(*rs);
                 let rt_enc = reg_to_gpr_num(*rt);
-                let word = encode_cmp_rr(*op, rd_enc, rs_enc, rt_enc);
-                emit_word(sink, word);
+                let cmp_word = encode_cmp_rr(*op, 0, rs_enc, rt_enc);
+                emit_word(sink, cmp_word);
+                let mux_word = encode_pred_to_gpr(rd_enc, 0);
+                emit_word(sink, mux_word);
             }
             Inst::CmpRI { op, rd, rs, imm } => {
+                // See `Inst::CmpRR` above (code-review item #17).
                 let rd_enc = reg_to_gpr_num(rd.to_reg());
                 let rs_enc = reg_to_gpr_num(*rs);
-                let word = encode_cmp_ri(*op, rd_enc, rs_enc, *imm);
-                emit_word(sink, word);
+                let cmp_word = encode_cmp_ri(*op, 0, rs_enc, *imm);
+                emit_word(sink, cmp_word);
+                let mux_word = encode_pred_to_gpr(rd_enc, 0);
+                emit_word(sink, mux_word);
             }
             Inst::CondBr {
                 pred,
@@ -228,10 +238,18 @@ impl MachInstEmit for Inst {
                 taken,
                 not_taken,
             } => {
-                // Emit conditional branch to `taken`.
+                // Code-review fix (item #17): `pred` is a GPR holding a
+                // real 0/1 boolean value (as now actually materialized by
+                // `CmpRR`/`CmpRI`/`SfCmp`/`DfCmp`/etc.), not a predicate
+                // register index. Hexagon's conditional branch only tests a
+                // predicate register, so convert the GPR into the fixed
+                // scratch predicate P0 first, then branch on P0.
                 let pred_enc = reg_to_gpr_num(*pred);
+                let gpr_to_pred_word = encode_gpr_to_pred(0, pred_enc);
+                emit_word(sink, gpr_to_pred_word);
+                // Emit conditional branch to `taken`.
                 let offset = 0i32; // Will be patched by label resolution.
-                let word = encode_cond_branch(pred_enc, *negated, offset);
+                let word = encode_cond_branch(0, *negated, offset);
                 emit_word(sink, word);
                 sink.use_label_at_offset(sink.cur_offset() - 4, *taken, LabelUse::Branch21);
                 // Emit unconditional jump to `not_taken`.

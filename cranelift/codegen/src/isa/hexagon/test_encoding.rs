@@ -24,6 +24,12 @@ fn wreg(n: usize) -> Writable<crate::machinst::Reg> {
 }
 
 fn emit_instruction_u32(inst: &Inst) -> u32 {
+    let words = emit_instruction_words(inst);
+    assert_eq!(words.len(), 1);
+    words[0]
+}
+
+fn emit_instruction_words(inst: &Inst) -> alloc::vec::Vec<u32> {
     let mut buffer = MachBuffer::new();
     let flags = crate::isa::hexagon::settings::Flags::new(
         &crate::settings::Flags::new(crate::settings::builder()),
@@ -35,8 +41,11 @@ fn emit_instruction_u32(inst: &Inst) -> u32 {
     let constants = VCodeConstants::default();
     let mut ctrl_plane = ControlPlane::default();
     let bytes = buffer.finish(&constants, &mut ctrl_plane).data.to_vec();
-    assert_eq!(bytes.len(), 4);
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    assert_eq!(bytes.len() % 4, 0);
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 #[test]
@@ -268,47 +277,39 @@ fn test_control_flow_encoding() {
 
 #[test]
 fn test_compare_encoding() {
-    // Integer compares (Eq/Gt/Gtu/Lt/Ltu) write directly to a predicate-class
-    // destination via `encode_cmp_rr`; all component encodings validated
-    // against `llvm-mc -arch=hexagon`.
+    // Integer compares (Eq/Gt/Gtu/Lt/Ltu) write to the fixed scratch
+    // predicate P0 via `encode_cmp_rr`, then a `PredToGpr` mux materializes
+    // the 0/1 result into the actual destination GPR (code-review item
+    // #17: `cmp.xx` alone only writes a predicate register, disjoint from
+    // the GPR file regalloc believes this instruction defines). All
+    // component encodings validated against `llvm-mc -arch=hexagon`.
     for op in [CmpOp::Eq, CmpOp::Gt, CmpOp::Gtu, CmpOp::Lt, CmpOp::Ltu] {
         let inst = Inst::CmpRR {
             op,
-            rd: wreg(0),
+            rd: wreg(4),
             rs: rreg(2),
             rt: rreg(3),
         };
-        assert_eq!(
-            emit_instruction_u32(&inst),
-            encode_cmp_rr(op, 0, 2, 3) | PARSE_BITS_END
-        );
+        let words = emit_instruction_words(&inst);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0], encode_cmp_rr(op, 0, 2, 3) | PARSE_BITS_END);
+        assert_eq!(words[1], encode_pred_to_gpr(4, 0) | PARSE_BITS_END);
     }
 
     // Float compare (SfCmp) emits `sfcmp.xx(...)` into P0 followed by a
     // predicate-to-GPR transfer materializing 0/1 into `rd`.
-    let flt = {
-        let mut buffer = MachBuffer::new();
-        let flags = crate::isa::hexagon::settings::Flags::new(
-            &crate::settings::Flags::new(crate::settings::builder()),
-            &crate::isa::hexagon::settings::builder(),
-        );
-        let emit_info = EmitInfo::new(flags);
-        let mut state = EmitState::default();
-        Inst::SfCmp {
-            op: SfCmpOp::Gt,
-            rd: wreg(4),
-            rs: rreg(3),
-            rt: rreg(2),
-        }
-        .emit(&mut buffer, &emit_info, &mut state);
-        let constants = VCodeConstants::default();
-        let mut ctrl_plane = ControlPlane::default();
-        buffer.finish(&constants, &mut ctrl_plane).data.to_vec()
-    };
-    let w0 = u32::from_le_bytes([flt[0], flt[1], flt[2], flt[3]]);
-    let w1 = u32::from_le_bytes([flt[4], flt[5], flt[6], flt[7]]);
-    assert_eq!(w0, encode_sf_cmp(SfCmpOp::Gt, 0, 3, 2) | PARSE_BITS_END);
-    assert_eq!(w1, encode_pred_to_gpr(4, 0) | PARSE_BITS_END);
+    let flt_words = emit_instruction_words(&Inst::SfCmp {
+        op: SfCmpOp::Gt,
+        rd: wreg(4),
+        rs: rreg(3),
+        rt: rreg(2),
+    });
+    assert_eq!(flt_words.len(), 2);
+    assert_eq!(
+        flt_words[0],
+        encode_sf_cmp(SfCmpOp::Gt, 0, 3, 2) | PARSE_BITS_END
+    );
+    assert_eq!(flt_words[1], encode_pred_to_gpr(4, 0) | PARSE_BITS_END);
 }
 
 #[test]
